@@ -290,6 +290,35 @@ pub fn open_network_settings(page: &str) -> Result<(), String> {
     }
 }
 
+/// Safely launches an allowlisted shell app name (`explorer.exe`, `wt.exe`,
+/// `msedge.exe`, `calc.exe`, `notepad.exe`), `ms-settings:` URI, or an existing
+/// local `.exe` path. Rejects arbitrary scripts or unsafe URI schemes.
+pub fn launch_app(target: &str) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Empty launch target".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ms-settings:") || is_valid_http_url(trimmed) {
+        return open_safe_uri(trimmed);
+    }
+    let allowlisted = matches!(
+        lower.as_str(),
+        "explorer.exe" | "wt.exe" | "msedge.exe" | "calc.exe" | "notepad.exe" | "taskmgr.exe"
+    );
+    let existing_exe = lower.ends_with(".exe") && std::path::Path::new(trimmed).exists();
+    if !allowlisted && !existing_exe {
+        return Err(format!("Blocked non-allowlisted launch target: {trimmed}"));
+    }
+    let wide = HSTRING::from(trimmed);
+    let res = unsafe { ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOW) };
+    if (res.0 as isize) <= 32 {
+        Err(format!("ShellExecuteW failed with code {}", res.0 as isize))
+    } else {
+        Ok(())
+    }
+}
+
 fn query_process_exe_name(hwnd: HWND) -> Option<String> {
     let mut pid: u32 = 0;
     unsafe {

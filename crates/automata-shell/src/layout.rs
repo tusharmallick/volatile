@@ -1,13 +1,19 @@
 //! Pure, Windows-independent layout engine supporting all four screen edges,
 //! multiple resolutions, standard/compact/tablet presets, floating docks,
 //! three drag-and-drop zones, vertical orientation adaptation, RTL mirroring,
-//! UI Automation names/values, and text truncation tracking.
+//! live interactive popup contexts, UI Automation names/values, and text
+//! truncation tracking.
 
 use automata_core::{
-    BarAlignment, Config, DockEdge, Localizer, PillRestingState, SearchMode, SettingsPage,
-    SizePreset, StartStyle, StickerAnchor, WindowInfo, desktop_tag_color, keys_of,
+    BarAlignment, Config, DockEdge, Localizer, PillRestingState, SearchMode, SimpleDate,
+    StartStyle, StickerAnchor, WindowInfo, desktop_tag_color, keys_of,
 };
-use automata_shapes::{Color, Rect};
+use automata_shapes::{Color, Insets, Rect};
+
+use crate::panels::{
+    ActiveTimer, START_APPS, TodoItem, display_setting_value, eval_start_search, page_from_slug,
+    setting_slider_value,
+};
 
 /// Semantic kind of a laid-out UI element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +39,9 @@ pub(crate) enum NodeKind {
     SettingRow,
     Toggle,
     Slider,
+    Button,
     CalendarCell,
+    QrMatrix,
 }
 
 /// Single laid-out interactive or visual element with accessibility metadata.
@@ -65,6 +73,48 @@ pub(crate) struct TruncatedText {
     pub(crate) rendered: String,
 }
 
+/// Dynamic live data passed when laying out interactive popup panels.
+#[derive(Debug, Clone)]
+pub(crate) struct PanelContext<'a> {
+    pub(crate) today: SimpleDate,
+    pub(crate) cal_year: i32,
+    pub(crate) cal_month: u8,
+    pub(crate) start_query: &'a str,
+    pub(crate) todos: &'a [TodoItem],
+    pub(crate) volume_pct: u8,
+    pub(crate) muted: bool,
+    pub(crate) net_connected: bool,
+    pub(crate) net_label: &'a str,
+    pub(crate) clipboard_items: &'a [(u64, String, bool)],
+    pub(crate) clipboard_qr_text: Option<&'a str>,
+    pub(crate) active_timer: Option<&'a ActiveTimer>,
+    pub(crate) status_note: &'a str,
+}
+
+impl Default for PanelContext<'static> {
+    fn default() -> Self {
+        Self {
+            today: SimpleDate {
+                year: 2026,
+                month: 12,
+                day: 29,
+            },
+            cal_year: 2026,
+            cal_month: 12,
+            start_query: "",
+            todos: &[],
+            volume_pct: 68,
+            muted: false,
+            net_connected: true,
+            net_label: "Connected",
+            clipboard_items: &[],
+            clipboard_qr_text: None,
+            active_timer: None,
+            status_note: "",
+        }
+    }
+}
+
 /// Complete scene produced by the shared layout engine for both live overlay
 /// painting and offline deterministic PNG rendering.
 #[derive(Debug, Clone)]
@@ -92,8 +142,19 @@ impl ViewScene {
     }
 }
 
+/// Dynamic bar inputs shared by offline rendering and the live shell.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BarDynamic<'a> {
+    pub(crate) active_desktop: u32,
+    pub(crate) is_rtl: bool,
+    pub(crate) time_text: &'a str,
+    pub(crate) date_text: &'a str,
+    pub(crate) pill_override: Option<&'a str>,
+    pub(crate) greeting_key: &'a str,
+    pub(crate) has_active_timer: bool,
+}
+
 /// Computes the primary taskbar/dock layout for any monitor rectangle and edge.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_bar_scene(
     view_name: &str,
     surface_w: u32,
@@ -101,11 +162,17 @@ pub(crate) fn compute_bar_scene(
     cfg: &Config,
     loc: &Localizer,
     windows: &[WindowInfo],
-    active_desktop: u32,
-    is_rtl: bool,
-    time_text: &str,
-    date_text: &str,
+    dyn_bar: BarDynamic<'_>,
 ) -> ViewScene {
+    let BarDynamic {
+        active_desktop,
+        is_rtl,
+        time_text,
+        date_text,
+        pill_override,
+        greeting_key,
+        has_active_timer,
+    } = dyn_bar;
     let edge = cfg.layout.edge;
     let scale = (cfg.layout.ui_scale.clamp(70, 150) as f32) / 100.0;
     let (base_h, base_slot, _spacing_metric) = cfg.layout.size_preset.metrics();
@@ -131,7 +198,6 @@ pub(crate) fn compute_bar_scene(
         let outer_margin = if cfg.layout.floating_dock { 16.0 } else { 0.0 };
         let max_bar_w = (screen.width - outer_margin * 2.0).max(200.0);
 
-        // Compute zone widths dynamically.
         type ZoneItem = (
             NodeKind,
             String,
@@ -147,7 +213,6 @@ pub(crate) fn compute_bar_scene(
         let mut mid_items: Vec<ZoneItem> = Vec::new();
         let mut right_items: Vec<ZoneItem> = Vec::new();
 
-        // Start button (unless hidden)
         if cfg.start_search.start_style != StartStyle::Hidden {
             left_items.push((
                 NodeKind::StartButton,
@@ -161,7 +226,6 @@ pub(crate) fn compute_bar_scene(
                 0,
             ));
         }
-        // Search
         match cfg.start_search.search_mode {
             SearchMode::Hidden => {}
             SearchMode::IconOnly => {
@@ -196,7 +260,6 @@ pub(crate) fn compute_bar_scene(
                 ));
             }
         }
-        // Personalization tag badge
         if cfg.personalization.tag_enabled && !cfg.personalization.tag_text.trim().is_empty() {
             let tw = (76.0 * scale).max(52.0);
             left_items.push((
@@ -211,7 +274,6 @@ pub(crate) fn compute_bar_scene(
                 0,
             ));
         }
-        // Virtual desktop indicator dots
         let desktop_count = cfg.desktops.len().clamp(1, 5);
         if desktop_count > 1 || cfg.layout.alignment == BarAlignment::Center {
             let dw = (desktop_count.max(2) as f32 * 14.0 + 16.0) * scale;
@@ -234,7 +296,6 @@ pub(crate) fn compute_bar_scene(
             ));
         }
 
-        // Apps zone (pinned apps + open window counts)
         let label_extra = if cfg.layout.show_app_labels {
             (cfg.layout.label_max_width.clamp(48, 160) as f32 * scale * 0.72).round()
         } else {
@@ -272,13 +333,11 @@ pub(crate) fn compute_bar_scene(
             ));
         }
 
-        // Stickers (anchored near end of apps by default)
         for st in &cfg.stickers {
             let target = match st.anchor {
                 StickerAnchor::ByStart => &mut left_items,
                 StickerAnchor::EndOfApps => &mut mid_items,
-                StickerAnchor::ByClock => &mut right_items,
-                StickerAnchor::OnPill => &mut right_items,
+                StickerAnchor::ByClock | StickerAnchor::OnPill => &mut right_items,
             };
             target.push((
                 NodeKind::Sticker,
@@ -297,43 +356,49 @@ pub(crate) fn compute_bar_scene(
             ));
         }
 
-        // Dynamic Pill
         if cfg.pill.enabled {
-            let pill_label = match cfg.pill.resting_state {
-                PillRestingState::Greeting => loc.t("pill.greeting.afternoon").to_string(),
-                PillRestingState::Date => date_text.to_string(),
-                PillRestingState::Weather => "21° Clear".to_string(),
-                PillRestingState::OwnWords => {
-                    if cfg.pill.own_words.is_empty() {
-                        loc.t("app.name").to_string()
-                    } else {
-                        cfg.pill.own_words.clone()
+            let pill_label = if let Some(ov) = pill_override {
+                ov.to_string()
+            } else {
+                match cfg.pill.resting_state {
+                    PillRestingState::Greeting => loc.t(greeting_key).to_string(),
+                    PillRestingState::Date => date_text.to_string(),
+                    PillRestingState::Weather => "21° Clear".to_string(),
+                    PillRestingState::OwnWords => {
+                        if cfg.pill.own_words.is_empty() {
+                            loc.t("app.name").to_string()
+                        } else {
+                            cfg.pill.own_words.clone()
+                        }
                     }
+                    PillRestingState::Dot => "•".to_string(),
+                    PillRestingState::Nothing => String::new(),
                 }
-                PillRestingState::Dot => "•".to_string(),
-                PillRestingState::Nothing => String::new(),
             };
-            if cfg.pill.resting_state != PillRestingState::Nothing {
-                let pw = if cfg.pill.resting_state == PillRestingState::Dot {
+            if !pill_label.is_empty() {
+                let pw = if cfg.pill.resting_state == PillRestingState::Dot && !has_active_timer {
                     28.0 * scale
                 } else {
-                    (136.0 * scale).min(max_bar_w * 0.22)
+                    (144.0 * scale).min(max_bar_w * 0.22)
                 };
                 right_items.push((
                     NodeKind::DynamicPill,
                     "pill".into(),
                     pw,
                     pill_label,
-                    "live".into(),
+                    if has_active_timer {
+                        "timer".into()
+                    } else {
+                        "live".into()
+                    },
                     None,
-                    false,
+                    has_active_timer,
                     0,
                     0,
                 ));
             }
         }
 
-        // Utility controls
         if cfg.widgets.enabled {
             right_items.push((
                 NodeKind::WidgetsButton,
@@ -371,7 +436,7 @@ pub(crate) fn compute_bar_scene(
                 0,
             ));
         }
-        let clock_w = (72.0 * scale).max(58.0);
+        let clock_w = (74.0 * scale).max(58.0);
         right_items.push((
             NodeKind::Clock,
             "clock".into(),
@@ -387,7 +452,7 @@ pub(crate) fn compute_bar_scene(
             right_items.push((
                 NodeKind::ShowDesktop,
                 "show-desktop".into(),
-                (10.0 * scale).max(8.0),
+                (12.0 * scale).max(10.0),
                 loc.t("nav.show_desktop").into(),
                 String::new(),
                 None,
@@ -428,7 +493,6 @@ pub(crate) fn compute_bar_scene(
         };
         let bar_rect = Rect::new(bar_x, bar_y, bar_w, thickness);
 
-        // Compute scale factor if bar must shrink to fit narrow resolutions.
         let avail_items_w = (bar_w - gap_pad * 2.0 - div_w * 2.0).max(120.0);
         let content_sum = (left_w + mid_w + right_w).max(1.0);
         let compress = (avail_items_w / content_sum).min(1.0);
@@ -559,7 +623,6 @@ pub(crate) fn compute_bar_scene(
             );
         }
 
-        // Clamp every node strictly inside bar_rect.
         for n in &mut nodes {
             if n.kind != NodeKind::BarSurface {
                 let r = n.rect;
@@ -596,7 +659,7 @@ pub(crate) fn compute_bar_scene(
     let v_margin = if cfg.layout.floating_dock { 16.0 } else { 0.0 };
     let max_bar_h = (screen.height - v_margin * 2.0).max(200.0);
     let slot_v = (slot * 0.92).round().max(30.0);
-    let count = 2 + cfg.pinned_apps.len() + 3; // start, search, apps, widgets, qs, clock
+    let count = 2 + cfg.pinned_apps.len() + 3;
     let natural_h = count as f32 * (slot_v + 4.0) + 28.0;
     let bar_h = natural_h.min(max_bar_h);
     let bar_y = ((screen.height - bar_h) * 0.5).max(v_margin);
@@ -694,8 +757,7 @@ pub(crate) fn compute_bar_scene(
     }
 }
 
-/// Computes rich panel scenes for `settings-*`, `start`, `widgets`,
-/// `quick-settings`, `clock`, and `clipboard`.
+/// Offline / default wrapper around [`compute_panel_scene_with_ctx`].
 pub(crate) fn compute_panel_scene(
     view_name: &str,
     surface_w: u32,
@@ -704,8 +766,30 @@ pub(crate) fn compute_panel_scene(
     loc: &Localizer,
     is_rtl: bool,
 ) -> ViewScene {
+    compute_panel_scene_with_ctx(
+        view_name,
+        surface_w,
+        surface_h,
+        cfg,
+        loc,
+        is_rtl,
+        &PanelContext::default(),
+    )
+}
+
+/// Computes interactive panel scenes for `settings-*`, `start`, `widgets`,
+/// `quick-settings`, `clock`, and `clipboard`.
+pub(crate) fn compute_panel_scene_with_ctx(
+    view_name: &str,
+    surface_w: u32,
+    surface_h: u32,
+    cfg: &Config,
+    loc: &Localizer,
+    is_rtl: bool,
+    ctx: &PanelContext<'_>,
+) -> ViewScene {
     let container = Rect::new(0.0, 0.0, surface_w as f32, surface_h as f32);
-    let panel = container.inset(automata_shapes::Insets::uniform(28.0));
+    let panel = container.inset(Insets::uniform(24.0));
     let mut nodes = Vec::new();
     let mut truncations = Vec::new();
 
@@ -730,7 +814,13 @@ pub(crate) fn compute_panel_scene(
         "start" => format!("{}  —  {}", loc.t("app.name"), loc.t("nav.start")),
         "widgets" => format!("{}  —  {}", loc.t("app.name"), loc.t("nav.widgets")),
         "quick-settings" => format!("{}  —  {}", loc.t("app.name"), loc.t("nav.quick_settings")),
-        "clock" => format!("{}  —  {}", loc.t("app.name"), loc.t("clock.tab.calendar")),
+        "clock" => format!(
+            "{}  —  {}  {:04}-{:02}",
+            loc.t("app.name"),
+            loc.t("clock.tab.calendar"),
+            ctx.cal_year,
+            ctx.cal_month
+        ),
         "clipboard" => format!("{}  —  {}", loc.t("app.name"), loc.t("nav.clipboard")),
         _ => format!("{}  —  {}", loc.t("app.name"), loc.t("nav.settings")),
     };
@@ -739,8 +829,39 @@ pub(crate) fn compute_panel_scene(
         id: "panel-header".into(),
         rect: header_rect,
         label: header_title.clone(),
-        secondary: if is_rtl { "RTL".into() } else { "LTR".into() },
+        secondary: if ctx.status_note.is_empty() {
+            if is_rtl { "RTL".into() } else { "LTR".into() }
+        } else {
+            ctx.status_note.into()
+        },
         accessible_name: header_title,
+        accessible_value: String::new(),
+        accent: None,
+        active: false,
+        badge_count: 0,
+        indicator_count: 0,
+        truncated: false,
+        value_0_100: None,
+    });
+
+    // Close button on every panel header.
+    let close_raw = Rect::new(
+        header_rect.right() - 28.0,
+        header_rect.top() + 3.0,
+        28.0,
+        26.0,
+    );
+    nodes.push(LayoutNode {
+        kind: NodeKind::Button,
+        id: "panel:close".into(),
+        rect: if is_rtl {
+            close_raw.mirror_x(panel)
+        } else {
+            close_raw
+        },
+        label: "X".into(),
+        secondary: String::new(),
+        accessible_name: loc.t("action.close").into(),
         accessible_value: String::new(),
         accent: None,
         active: false,
@@ -759,28 +880,39 @@ pub(crate) fn compute_panel_scene(
 
     if view_name.starts_with("settings") {
         let slug = view_name.strip_prefix("settings-").unwrap_or("appearance");
-        let active_page = match slug {
-            "look" | "appearance" => SettingsPage::Appearance,
-            "layout" => SettingsPage::Layout,
-            "taskbar" => SettingsPage::Taskbar,
-            "applications" => SettingsPage::Applications,
-            "multitasking" => SettingsPage::Multitasking,
-            "start" | "start_search" => SettingsPage::StartAndSearch,
-            "widgets" => SettingsPage::Widgets,
-            "system" => SettingsPage::System,
-            "personalization" => SettingsPage::Personalization,
-            "stickers" => SettingsPage::Stickers,
-            "profiles" => SettingsPage::Profiles,
-            "accessibility" => SettingsPage::Accessibility,
-            "language" => SettingsPage::Language,
-            "privacy" => SettingsPage::PrivacyAndSecurity,
-            "advanced" => SettingsPage::Advanced,
-            _ => SettingsPage::Appearance,
-        };
+        let active_page = page_from_slug(slug);
+
+        // Reset button beside Close.
+        let reset_raw = Rect::new(
+            header_rect.right() - 104.0,
+            header_rect.top() + 3.0,
+            68.0,
+            26.0,
+        );
+        nodes.push(LayoutNode {
+            kind: NodeKind::Button,
+            id: "settings:reset".into(),
+            rect: if is_rtl {
+                reset_raw.mirror_x(panel)
+            } else {
+                reset_raw
+            },
+            label: loc.t("settings.reset").into(),
+            secondary: String::new(),
+            accessible_name: loc.t("settings.reset").into(),
+            accessible_value: String::new(),
+            accent: None,
+            active: false,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
 
         let side_w = 196.0_f32.min(body.width * 0.28);
-        let row_h = ((body.height - 8.0) / SettingsPage::ALL.len() as f32).clamp(22.0, 32.0);
-        for (i, &page) in SettingsPage::ALL.iter().enumerate() {
+        let row_h =
+            ((body.height - 8.0) / automata_core::SettingsPage::ALL.len() as f32).clamp(22.0, 32.0);
+        for (i, &page) in automata_core::SettingsPage::ALL.iter().enumerate() {
             let raw = Rect::new(body.x, body.y + i as f32 * row_h, side_w, row_h - 3.0);
             let rect = if is_rtl { raw.mirror_x(body) } else { raw };
             let title = loc.t(page.title_key());
@@ -822,7 +954,8 @@ pub(crate) fn compute_panel_scene(
             );
             let rect = if is_rtl { raw.mirror_x(body) } else { raw };
             let pretty = k.replace(['.', '_'], " ");
-            let slider = setting_preview_value(cfg, k);
+            let slider = setting_slider_value(cfg, k);
+            let val_text = display_setting_value(cfg, k);
             nodes.push(LayoutNode {
                 kind: if slider.is_some() {
                     NodeKind::Slider
@@ -832,9 +965,9 @@ pub(crate) fn compute_panel_scene(
                 id: format!("setting:{k}"),
                 rect,
                 label: pretty.clone(),
-                secondary: setting_preview_text(cfg, k),
+                secondary: val_text.clone(),
                 accessible_name: pretty,
-                accessible_value: setting_preview_text(cfg, k),
+                accessible_value: val_text,
                 accent: None,
                 active: true,
                 badge_count: 0,
@@ -843,7 +976,135 @@ pub(crate) fn compute_panel_scene(
                 value_0_100: slider,
             });
         }
+    } else if view_name == "start" {
+        let search_rect = Rect::new(body.x, body.y, body.width, 40.0);
+        let search_display = if ctx.start_query.is_empty() {
+            loc.t("nav.search_placeholder").to_string()
+        } else {
+            ctx.start_query.to_string()
+        };
+        nodes.push(LayoutNode {
+            kind: NodeKind::SearchBox,
+            id: "start:search".into(),
+            rect: search_rect,
+            label: search_display,
+            secondary: String::new(),
+            accessible_name: loc.t("nav.search").into(),
+            accessible_value: ctx.start_query.into(),
+            accent: None,
+            active: true,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
+
+        let eval = eval_start_search(ctx.start_query, ctx.today);
+        let mut top_y = body.y + 52.0;
+
+        if let Some(calc) = eval.calc_text {
+            nodes.push(LayoutNode {
+                kind: NodeKind::Card,
+                id: "start:calc".into(),
+                rect: Rect::new(body.x, top_y, body.width, 48.0),
+                label: format!("Calculator  {calc}"),
+                secondary: "Press Enter to copy result".into(),
+                accessible_name: calc,
+                accessible_value: String::new(),
+                accent: None,
+                active: true,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: false,
+                value_0_100: None,
+            });
+            top_y += 58.0;
+        }
+        if let Some((secs, ref label)) = eval.timer_secs {
+            let lbl = if label.is_empty() {
+                "Timer".to_string()
+            } else {
+                label.clone()
+            };
+            nodes.push(LayoutNode {
+                kind: NodeKind::Card,
+                id: "start:timer".into(),
+                rect: Rect::new(body.x, top_y, body.width, 48.0),
+                label: format!("Start timer: {lbl} ({secs}s)"),
+                secondary: "Click or press Enter to start".into(),
+                accessible_name: lbl,
+                accessible_value: format!("{secs}s"),
+                accent: None,
+                active: true,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: false,
+                value_0_100: None,
+            });
+            top_y += 58.0;
+        }
+
+        let cols = 3usize;
+        let cw = (body.width - 24.0) / 3.0;
+        let ch = 78.0;
+        for (slot_i, &app_idx) in eval.app_indices.iter().take(6).enumerate() {
+            let app = START_APPS[app_idx];
+            let r = slot_i / cols;
+            let c = slot_i % cols;
+            let raw = Rect::new(
+                body.x + c as f32 * (cw + 12.0),
+                top_y + r as f32 * (ch + 12.0),
+                cw,
+                ch,
+            );
+            let rect = if is_rtl { raw.mirror_x(body) } else { raw };
+            nodes.push(LayoutNode {
+                kind: NodeKind::Card,
+                id: format!("launch:{}", app.target),
+                rect,
+                label: app.name.into(),
+                secondary: app.keywords.into(),
+                accessible_name: app.name.into(),
+                accessible_value: app.target.into(),
+                accent: None,
+                active: slot_i == 0,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: false,
+                value_0_100: None,
+            });
+        }
+        // Bottom settings shortcut button
+        nodes.push(LayoutNode {
+            kind: NodeKind::Button,
+            id: "start:open-settings".into(),
+            rect: Rect::new(body.x, body.bottom() - 34.0, 148.0, 32.0),
+            label: loc.t("nav.settings").into(),
+            secondary: String::new(),
+            accessible_name: loc.t("nav.settings").into(),
+            accessible_value: String::new(),
+            accent: None,
+            active: false,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
     } else if view_name == "widgets" {
+        let hijri = ctx.today.to_hijri();
+        let cal_sub = if cfg.widgets.lunar_calendar {
+            format!(
+                "{}  ·  {} {}, {} AH",
+                ctx.today.format_iso(),
+                hijri.day,
+                hijri.month_name(),
+                hijri.year
+            )
+        } else {
+            format!("{}  ·  Hijri toggle in Settings", ctx.today.format_iso())
+        };
+        let open_todos = ctx.todos.iter().filter(|t| !t.done).count();
+        let todo_summary = format!("{open_todos} open · click cards to toggle");
         let cards = [
             (
                 "weather",
@@ -860,17 +1121,13 @@ pub(crate) fn compute_panel_scene(
                 loc.t("widgets.system"),
                 "On-demand only (idle polling OFF)",
             ),
-            (
-                "calendar",
-                loc.t("widgets.calendar"),
-                "Tue 29 Dec 2026  ·  Hijri optional",
-            ),
+            ("calendar", loc.t("widgets.calendar"), &cal_sub),
             (
                 "rss",
                 loc.t("widgets.rss"),
                 "Zero-dep RSS 2.0 & Atom · HTTPS-only",
             ),
-            ("todo", loc.t("widgets.todo"), "3 tasks remaining today"),
+            ("todo", loc.t("widgets.todo"), &todo_summary),
         ];
         let cols = 2usize;
         let cw = (body.width - 14.0) * 0.5;
@@ -885,16 +1142,21 @@ pub(crate) fn compute_panel_scene(
                 ch,
             );
             let rect = if is_rtl { raw.mirror_x(body) } else { raw };
+            let card_id = if *id == "todo" {
+                "widget:todo-cycle".to_string()
+            } else {
+                format!("card:{id}")
+            };
             nodes.push(LayoutNode {
                 kind: NodeKind::Card,
-                id: format!("card:{id}"),
+                id: card_id,
                 rect,
                 label: (*title).into(),
                 secondary: (*sub).into(),
                 accessible_name: (*title).into(),
                 accessible_value: (*sub).into(),
                 accent: None,
-                active: true,
+                active: *id == "todo",
                 badge_count: 0,
                 indicator_count: 0,
                 truncated: false,
@@ -902,21 +1164,42 @@ pub(crate) fn compute_panel_scene(
             });
         }
     } else if view_name == "quick-settings" {
+        let dark_on = cfg.appearance.theme == automata_core::ConfigTheme::Dark;
         let toggles = [
-            (loc.t("qs.wifi"), "Connected", true),
-            (loc.t("qs.bluetooth"), "Settings", false),
-            (loc.t("qs.vpn"), "Settings", false),
-            (loc.t("qs.hotspot"), "Settings", false),
-            (loc.t("qs.airplane"), "Settings", false),
-            (loc.t("qs.night_light"), "Settings", false),
-            (loc.t("qs.dark_mode"), "On", true),
-            (loc.t("qs.power_mode"), "Balanced", false),
-            (loc.t("qs.color_picker"), "Ready", false),
+            (
+                "qs:wifi",
+                loc.t("qs.wifi"),
+                ctx.net_label,
+                ctx.net_connected,
+            ),
+            ("qs:bluetooth", loc.t("qs.bluetooth"), "Settings", false),
+            ("qs:vpn", loc.t("qs.vpn"), "Settings", false),
+            ("qs:hotspot", loc.t("qs.hotspot"), "Settings", false),
+            ("qs:airplane", loc.t("qs.airplane"), "Settings", false),
+            ("qs:nightlight", loc.t("qs.night_light"), "Settings", false),
+            (
+                "qs:dark_mode",
+                loc.t("qs.dark_mode"),
+                if dark_on { "On" } else { "Off" },
+                dark_on,
+            ),
+            (
+                "qs:calm_mode",
+                "Calm mode",
+                if cfg.calm_mode { "On" } else { "Off" },
+                cfg.calm_mode,
+            ),
+            (
+                "qs:mute",
+                "Mute",
+                if ctx.muted { "Muted" } else { "Active" },
+                ctx.muted,
+            ),
         ];
         let cols = 3usize;
         let tw = (body.width - 24.0) / 3.0;
         let th = 58.0;
-        for (i, (label, sub, on)) in toggles.iter().enumerate() {
+        for (i, (id, label, sub, on)) in toggles.iter().enumerate() {
             let r = i / cols;
             let c = i % cols;
             let raw = Rect::new(
@@ -928,7 +1211,7 @@ pub(crate) fn compute_panel_scene(
             let rect = if is_rtl { raw.mirror_x(body) } else { raw };
             nodes.push(LayoutNode {
                 kind: NodeKind::Toggle,
-                id: format!("qs:{i}"),
+                id: (*id).into(),
                 rect,
                 label: (*label).into(),
                 secondary: (*sub).into(),
@@ -942,40 +1225,104 @@ pub(crate) fn compute_panel_scene(
                 value_0_100: None,
             });
         }
-        let s1 = Rect::new(body.x, body.y + 224.0, body.width, 40.0);
-        let s2 = Rect::new(body.x, body.y + 276.0, body.width, 40.0);
         nodes.push(LayoutNode {
             kind: NodeKind::Slider,
             id: "qs:volume".into(),
-            rect: s1,
+            rect: Rect::new(body.x, body.y + 224.0, body.width, 42.0),
             label: loc.t("qs.sound").into(),
-            secondary: "68%".into(),
+            secondary: if ctx.muted {
+                "Muted".into()
+            } else {
+                format!("{}%", ctx.volume_pct)
+            },
             accessible_name: loc.t("qs.sound").into(),
-            accessible_value: "68%".into(),
+            accessible_value: format!("{}%", ctx.volume_pct),
             accent: None,
-            active: true,
+            active: !ctx.muted,
             badge_count: 0,
             indicator_count: 0,
             truncated: false,
-            value_0_100: Some(68),
+            value_0_100: Some(ctx.volume_pct),
         });
         nodes.push(LayoutNode {
-            kind: NodeKind::Slider,
-            id: "qs:brightness".into(),
-            rect: s2,
-            label: loc.t("qs.brightness").into(),
-            secondary: "80%".into(),
-            accessible_name: loc.t("qs.brightness").into(),
-            accessible_value: "80%".into(),
+            kind: NodeKind::Button,
+            id: "qs:sound-settings".into(),
+            rect: Rect::new(body.x, body.y + 280.0, 170.0, 34.0),
+            label: "Open Sound settings".into(),
+            secondary: String::new(),
+            accessible_name: "Open Sound settings".into(),
+            accessible_value: String::new(),
             accent: None,
-            active: true,
+            active: false,
             badge_count: 0,
             indicator_count: 0,
             truncated: false,
-            value_0_100: Some(80),
+            value_0_100: None,
+        });
+        nodes.push(LayoutNode {
+            kind: NodeKind::Button,
+            id: "qs:open-settings".into(),
+            rect: Rect::new(body.x + 184.0, body.y + 280.0, 148.0, 34.0),
+            label: loc.t("nav.settings").into(),
+            secondary: String::new(),
+            accessible_name: loc.t("nav.settings").into(),
+            accessible_value: String::new(),
+            accent: None,
+            active: false,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
         });
     } else if view_name == "clock" {
-        let grid = automata_core::SimpleDate::month_grid(2026, 12);
+        nodes.push(LayoutNode {
+            kind: NodeKind::Button,
+            id: "cal:prev".into(),
+            rect: Rect::new(body.x, body.y, 44.0, 28.0),
+            label: "<".into(),
+            secondary: String::new(),
+            accessible_name: "Previous month".into(),
+            accessible_value: String::new(),
+            accent: None,
+            active: false,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
+        nodes.push(LayoutNode {
+            kind: NodeKind::Button,
+            id: "cal:next".into(),
+            rect: Rect::new(body.x + 54.0, body.y, 44.0, 28.0),
+            label: ">".into(),
+            secondary: String::new(),
+            accessible_name: "Next month".into(),
+            accessible_value: String::new(),
+            accent: None,
+            active: false,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
+        if let Some(timer) = ctx.active_timer {
+            nodes.push(LayoutNode {
+                kind: NodeKind::Button,
+                id: "cal:clear-timer".into(),
+                rect: Rect::new(body.right() - 210.0, body.y, 210.0, 28.0),
+                label: format!("Timer: {} (click to clear)", timer.format_pill()),
+                secondary: String::new(),
+                accessible_name: "Clear active timer".into(),
+                accessible_value: timer.format_pill(),
+                accent: None,
+                active: true,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: false,
+                value_0_100: None,
+            });
+        }
+        let grid = SimpleDate::month_grid(ctx.cal_year, ctx.cal_month);
         let cell_w = body.width / 7.0;
         let cell_h = (body.height - 46.0) / 6.0;
         for (r, row) in grid.iter().enumerate() {
@@ -987,13 +1334,13 @@ pub(crate) fn compute_panel_scene(
                     cell_h - 4.0,
                 );
                 let rect = if is_rtl { raw.mirror_x(body) } else { raw };
-                let today = date.year == 2026 && date.month == 12 && date.day == 29;
+                let today = *date == ctx.today;
                 nodes.push(LayoutNode {
                     kind: NodeKind::CalendarCell,
                     id: format!("cal:{}", date.format_iso()),
                     rect,
                     label: format!("{}", date.day),
-                    secondary: if date.month == 12 {
+                    secondary: if date.month == ctx.cal_month {
                         String::new()
                     } else {
                         "dim".into()
@@ -1009,53 +1356,114 @@ pub(crate) fn compute_panel_scene(
                 });
             }
         }
-    } else {
-        // Start / Clipboard generic crisp card grid
-        let items = if view_name == "clipboard" {
-            vec![
-                ("DPAPI Protected", "AES/Windows user-key encryption at rest"),
-                ("Secret Skipping", "API keys & private keys never persisted"),
-                ("Windows.Media.Ocr", "On-demand local text extraction"),
-                ("QR Code Generator", "Zero-dependency local QR matrix"),
-            ]
-        } else {
-            vec![
-                ("Explorer", "File manager"),
-                ("Terminal", "Windows Terminal"),
-                ("Edge", "Browser"),
-                ("Settings", "System preferences"),
-                ("Calculator", "Math & date math"),
-                ("Timers", "Natural language timer"),
-            ]
-        };
-        let cols = 3usize;
-        let cw = (body.width - 24.0) / 3.0;
-        let ch = 88.0;
-        for (i, (title, sub)) in items.iter().enumerate() {
-            let r = i / cols;
-            let c = i % cols;
-            let raw = Rect::new(
-                body.x + c as f32 * (cw + 12.0),
-                body.y + r as f32 * (ch + 12.0),
-                cw,
-                ch,
-            );
-            let rect = if is_rtl { raw.mirror_x(body) } else { raw };
+    } else if view_name == "clipboard" {
+        nodes.push(LayoutNode {
+            kind: NodeKind::Button,
+            id: "clip:qr".into(),
+            rect: Rect::new(body.x, body.y, 120.0, 30.0),
+            label: if ctx.clipboard_qr_text.is_some() {
+                "Hide QR".into()
+            } else {
+                "Show QR".into()
+            },
+            secondary: String::new(),
+            accessible_name: "Toggle QR code".into(),
+            accessible_value: String::new(),
+            accent: None,
+            active: ctx.clipboard_qr_text.is_some(),
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
+        nodes.push(LayoutNode {
+            kind: NodeKind::Button,
+            id: "clip:clear".into(),
+            rect: Rect::new(body.x + 132.0, body.y, 100.0, 30.0),
+            label: loc.t("action.clear").into(),
+            secondary: String::new(),
+            accessible_name: loc.t("action.clear").into(),
+            accessible_value: String::new(),
+            accent: None,
+            active: false,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
+        if let Some(qr_text) = ctx.clipboard_qr_text {
+            let side = (body.height - 60.0).clamp(120.0, 240.0);
             nodes.push(LayoutNode {
-                kind: NodeKind::Card,
-                id: format!("item:{i}"),
-                rect,
-                label: (*title).into(),
-                secondary: (*sub).into(),
-                accessible_name: (*title).into(),
-                accessible_value: (*sub).into(),
+                kind: NodeKind::QrMatrix,
+                id: "clip:qr-matrix".into(),
+                rect: Rect::new(body.center().x - side * 0.5, body.y + 48.0, side, side),
+                label: qr_text.into(),
+                secondary: String::new(),
+                accessible_name: "QR Code".into(),
+                accessible_value: qr_text.into(),
                 accent: None,
-                active: i == 0,
+                active: true,
                 badge_count: 0,
                 indicator_count: 0,
                 truncated: false,
                 value_0_100: None,
             });
+        } else if ctx.clipboard_items.is_empty() {
+            let defaults = [
+                ("DPAPI Protected", "Windows user-key encryption at rest"),
+                ("Secret Skipping", "API keys & private keys never persisted"),
+                ("Windows.Media.Ocr", "On-demand local text extraction"),
+                ("QR Code Generator", "Zero-dependency local QR matrix"),
+            ];
+            let cols = 2usize;
+            let cw = (body.width - 14.0) * 0.5;
+            let ch = 84.0;
+            for (i, (title, sub)) in defaults.iter().enumerate() {
+                let r = i / cols;
+                let c = i % cols;
+                nodes.push(LayoutNode {
+                    kind: NodeKind::Card,
+                    id: format!("clip:info-{i}"),
+                    rect: Rect::new(
+                        body.x + c as f32 * (cw + 14.0),
+                        body.y + 44.0 + r as f32 * (ch + 14.0),
+                        cw,
+                        ch,
+                    ),
+                    label: (*title).into(),
+                    secondary: (*sub).into(),
+                    accessible_name: (*title).into(),
+                    accessible_value: (*sub).into(),
+                    accent: None,
+                    active: i == 0,
+                    badge_count: 0,
+                    indicator_count: 0,
+                    truncated: false,
+                    value_0_100: None,
+                });
+            }
+        } else {
+            for (i, (id, preview, pinned)) in ctx.clipboard_items.iter().take(6).enumerate() {
+                nodes.push(LayoutNode {
+                    kind: NodeKind::Card,
+                    id: format!("clip:copy:{id}"),
+                    rect: Rect::new(body.x, body.y + 44.0 + i as f32 * 56.0, body.width, 48.0),
+                    label: preview.clone(),
+                    secondary: if *pinned {
+                        "Pinned · click to copy".into()
+                    } else {
+                        "Click to copy back to clipboard".into()
+                    },
+                    accessible_name: preview.clone(),
+                    accessible_value: String::new(),
+                    accent: None,
+                    active: i == 0,
+                    badge_count: 0,
+                    indicator_count: 0,
+                    truncated: false,
+                    value_0_100: None,
+                });
+            }
         }
     }
 
@@ -1069,59 +1477,4 @@ pub(crate) fn compute_panel_scene(
         nodes,
         truncations,
     }
-}
-
-fn setting_preview_value(cfg: &Config, key: &str) -> Option<u8> {
-    match key {
-        "appearance.tint_strength" => Some(cfg.appearance.tint_strength),
-        "appearance.bar_opacity" => Some(cfg.appearance.bar_opacity),
-        "appearance.corner_roundness" => Some(cfg.appearance.corner_roundness),
-        "shadow.strength" => Some(cfg.shadow.strength),
-        "shadow.roundness" => Some(cfg.shadow.roundness),
-        "shadow.spread_percent" => {
-            Some(((cfg.shadow.spread_percent.saturating_sub(25)) * 100 / 195).min(100) as u8)
-        }
-        "shadow.offset_percent" => {
-            Some(((cfg.shadow.offset_percent + 100) * 100 / 350).clamp(0, 100) as u8)
-        }
-        _ => None,
-    }
-}
-
-fn setting_preview_text(cfg: &Config, key: &str) -> String {
-    match key {
-        "appearance.theme" => format!("{:?}", cfg.appearance.theme),
-        "appearance.backdrop" => format!("{:?}", cfg.appearance.backdrop),
-        "appearance.tint_strength" => format!("{}%", cfg.appearance.tint_strength),
-        "appearance.bar_opacity" => format!("{}%", cfg.appearance.bar_opacity),
-        "appearance.surface_color" => cfg.appearance.surface_color.clone(),
-        "appearance.corner_roundness" => format!("{}%", cfg.appearance.corner_roundness),
-        "appearance.border_mode" => format!("{:?}", cfg.appearance.border_mode),
-        "appearance.border_thickness" => format!("{:.1} px", cfg.appearance.border_thickness),
-        "appearance.border_color_mode" => format!("{:?}", cfg.appearance.border_color_mode),
-        "appearance.border_custom_hex" => cfg.appearance.border_custom_hex.clone(),
-        "appearance.accent_mode" => format!("{:?}", cfg.appearance.accent_mode),
-        "appearance.accent_custom_hex" => cfg.appearance.accent_custom_hex.clone(),
-        "appearance.app_icon_tint" => bool_label(cfg.appearance.app_icon_tint),
-        "appearance.indicator_style" => format!("{:?}", cfg.appearance.indicator_style),
-        "shadow.strength" => format!("{}%", cfg.shadow.strength),
-        "shadow.roundness" => format!("{}%", cfg.shadow.roundness),
-        "shadow.spread_percent" => format!("{}%", cfg.shadow.spread_percent),
-        "shadow.offset_percent" => format!("{}%", cfg.shadow.offset_percent),
-        "shadow.color_mode" => format!("{:?}", cfg.shadow.color_mode),
-        "shadow.custom_hex" => cfg.shadow.custom_hex.clone(),
-        "shadow.glow" => bool_label(cfg.shadow.glow),
-        "layout.edge" => format!("{:?}", cfg.layout.edge),
-        "layout.size_preset" => match cfg.layout.size_preset {
-            SizePreset::Standard => "Standard (40 px)".into(),
-            SizePreset::Compact => "Compact (32 px)".into(),
-            SizePreset::Tablet => "Tablet (48 px)".into(),
-        },
-        "language" => cfg.language.clone(),
-        _ => "Active".into(),
-    }
-}
-
-fn bool_label(v: bool) -> String {
-    if v { "On".into() } else { "Off".into() }
 }

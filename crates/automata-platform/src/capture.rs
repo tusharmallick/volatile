@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -22,6 +22,7 @@ pub struct Snapshot {
 }
 
 const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
 
 /// Captures a window's visible screen region using GDI `BitBlt`.
 pub fn capture_window_bitblt(hwnd_raw: u64) -> Result<Snapshot, String> {
@@ -158,4 +159,57 @@ pub fn copy_snapshot_to_clipboard(hwnd_raw: u64) -> Result<(u32, u32), String> {
         set_res.map_err(|e| format!("SetClipboardData failed: {e}"))?;
     }
     Ok((snap.width, snap.height))
+}
+
+/// Reads current Unicode text from the Windows clipboard on demand (no polling).
+pub fn read_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT).ok();
+        let text = handle.and_then(|h| {
+            let hmem = HGLOBAL(h.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 65_536 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hmem);
+            Some(s)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+/// Writes Unicode text to the Windows clipboard cleanly.
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        let hmem: HGLOBAL =
+            GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            return Err("GlobalLock failed".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        if OpenClipboard(None).is_err() {
+            return Err("OpenClipboard failed".to_string());
+        }
+        let _ = EmptyClipboard();
+        let set_res = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
+        let _ = CloseClipboard();
+        set_res.map_err(|e| format!("SetClipboardData failed: {e}"))?;
+    }
+    Ok(())
 }

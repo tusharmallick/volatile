@@ -6,6 +6,7 @@
 pub mod appbar;
 pub mod audio;
 pub mod capture;
+pub mod clock;
 pub mod connectivity;
 pub mod dpapi;
 pub mod hardware;
@@ -17,13 +18,18 @@ pub mod paths;
 pub mod recovery;
 pub mod virtual_desktops;
 pub mod windows_mgr;
+pub mod winevent;
 
 pub use appbar::AppBarRegistration;
 pub use audio::{
     AudioSessionInfo, enumerate_audio_sessions, enumerate_output_devices, get_master_volume,
     set_master_mute, set_master_volume,
 };
-pub use capture::{Snapshot, capture_window_bitblt, copy_snapshot_to_clipboard};
+pub use capture::{
+    Snapshot, capture_window_bitblt, copy_snapshot_to_clipboard, read_clipboard_text,
+    write_clipboard_text,
+};
+pub use clock::LocalClockSnapshot;
 pub use connectivity::{NetworkStatus, query_network_status};
 pub use dpapi::{ClipboardEntry, ClipboardStore, DpapiError, protect_bytes, unprotect_bytes};
 pub use hardware::{
@@ -35,7 +41,8 @@ pub use hotkeys::GlobalHotkey;
 pub use http::{HttpError, https_get};
 pub use ocr::{OcrError, is_ocr_available, recognize_bgra8};
 pub use overlay::{
-    OverlayCommand, OverlayEvent, OverlayFrame, active_overlay_hwnd, run_layered_overlay,
+    OverlayEvent, OverlayFrame, OverlayOutput, PopupUpdate, active_overlay_hwnd,
+    run_layered_overlay,
 };
 pub use paths::AppPaths;
 pub use recovery::{
@@ -45,9 +52,10 @@ pub use recovery::{
 pub use virtual_desktops::{is_window_on_current_desktop, window_desktop_id};
 pub use windows_mgr::{
     MonitorDescriptor, activate_window, bring_call_app_forward, close_window, enumerate_monitors,
-    enumerate_windows, is_foreground_fullscreen, minimize_window, open_cast_settings,
+    enumerate_windows, is_foreground_fullscreen, launch_app, minimize_window, open_cast_settings,
     open_network_settings, open_safe_uri, open_sound_settings,
 };
+pub use winevent::WinEventWatcher;
 
 #[cfg(test)]
 mod tests {

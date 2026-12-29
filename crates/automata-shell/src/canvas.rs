@@ -1,11 +1,14 @@
 //! Deterministic pure-Rust SDF glass rasterizer using the shared
 //! `automata-compose` 9-grid shadow brush, rounded-rectangle geometry, rim
-//! strokes, specular veil, crisp vector-style procedural icons, and 5x7 text.
+//! strokes, specular veil, crisp vector-style procedural icons, QR matrix
+//! rendering, live `automata-motion` hover/press/panel FX, and Uniscribe/GDI
+//! UTF-8 text masks.
 
 use automata_compose::{GlassSpec, ShadowNineGridBitmap, build_shadow_nine_grid_bgra};
-use automata_core::{Config, IndicatorStyle};
-use automata_shapes::{Color, CornerRadii, Edge, Palette, Rect, ShadowSpec, ThemeMode};
+use automata_core::{Config, IndicatorStyle, QrCode};
+use automata_shapes::{Color, CornerRadii, Edge, Insets, Palette, Rect, ShadowSpec, ThemeMode};
 
+use crate::animator::AnimationSnapshot;
 use crate::font::glyph_5x7;
 use crate::layout::{NodeKind, ViewScene};
 
@@ -52,8 +55,6 @@ impl Canvas {
         self.rgba[idx + 3] = out.a;
     }
 
-    /// Subtle atmospheric desktop wallpaper backdrop used only for offline preview
-    /// renders (`--render`), never for the live transparent overlay.
     pub(crate) fn fill_preview_backdrop(&mut self, light: bool, accent: Color) {
         let (w, h) = (self.width.max(1) as f32, self.height.max(1) as f32);
         for y in 0..self.height {
@@ -65,7 +66,6 @@ impl Canvas {
                 } else {
                     Color::rgb(12, 16, 26).lerp(Color::rgb(20, 28, 44), ty)
                 };
-                // Soft radial accent glow in top-left and bottom-right corners.
                 let d1 = ((tx - 0.18).powi(2) + (ty - 0.25).powi(2)).sqrt();
                 let d2 = ((tx - 0.82).powi(2) + (ty - 0.78).powi(2)).sqrt();
                 let g1 = ((1.0 - d1 * 1.45).max(0.0).powi(2)) * if light { 0.22 } else { 0.24 };
@@ -84,7 +84,6 @@ impl Canvas {
         }
     }
 
-    /// Anti-aliased SDF rounded rectangle fill.
     pub(crate) fn fill_rounded_rect(&mut self, rect: Rect, radii: CornerRadii, color: Color) {
         if color.a == 0 || rect.is_empty() {
             return;
@@ -115,7 +114,6 @@ impl Canvas {
         }
     }
 
-    /// Anti-aliased SDF rounded rectangle border/rim stroke.
     pub(crate) fn stroke_rounded_rect(
         &mut self,
         rect: Rect,
@@ -153,7 +151,6 @@ impl Canvas {
         }
     }
 
-    /// Draws the premultiplied BGRA 9-grid shadow texture built by `automata-compose`.
     pub(crate) fn draw_shadow_nine_grid(
         &mut self,
         bmp: &ShadowNineGridBitmap,
@@ -219,7 +216,6 @@ impl Canvas {
         for y in y0..y1 {
             let py = y as f32 + 0.5 - cy;
             let ty = ((y as f32 + 0.5 - rect.top()) * inv_h).clamp(0.0, 1.0);
-            // Smooth top-only specular fade reaching 0 by 55% height.
             let grad_t = (ty / 0.55).clamp(0.0, 1.0);
             let grad_c = top_color.lerp(bottom_color, grad_t * grad_t * (3.0 - 2.0 * grad_t));
             if grad_c.a == 0 {
@@ -317,15 +313,37 @@ impl Canvas {
             }
         }
     }
+
+    pub(crate) fn scale_all_alpha(&mut self, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a >= 0.999 {
+            return;
+        }
+        for px in self.rgba.as_chunks_mut::<4>().0 {
+            px[3] = (px[3] as f32 * a).round().clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
-/// Renders a complete [`ViewScene`] onto a [`Canvas`] using the real
-/// `automata-compose` glass spec and 9-grid shadow brush.
+/// Renders a scene cleanly (offline `--render` entry point).
 pub(crate) fn render_scene(
     scene: &ViewScene,
     cfg: &Config,
     palette: &Palette,
     preview_wallpaper: bool,
+) -> Canvas {
+    render_scene_fx(scene, cfg, palette, preview_wallpaper, None, 1.0)
+}
+
+/// Renders a scene with optional live `automata-motion` hover/press spring FX
+/// and panel reveal alpha multiplier.
+pub(crate) fn render_scene_fx(
+    scene: &ViewScene,
+    cfg: &Config,
+    palette: &Palette,
+    preview_wallpaper: bool,
+    fx: Option<&AnimationSnapshot>,
+    master_alpha: f32,
 ) -> Canvas {
     let mut canvas = Canvas::new(scene.width, scene.height, Color::TRANSPARENT);
     if preview_wallpaper {
@@ -334,8 +352,6 @@ pub(crate) fn render_scene(
 
     let edge: Edge = scene.edge.into();
     let shadow_spec: ShadowSpec = cfg.shadow_spec();
-
-    // Render primary glass surface first (shadow -> tint -> veil -> rim).
     let surf_rect = scene.bar_rect;
     let is_panel = scene.nodes.iter().any(|n| n.kind == NodeKind::PanelSurface);
     let mut glass = GlassSpec::from_config(
@@ -351,6 +367,7 @@ pub(crate) fn render_scene(
         let max_panel_r = (cfg.appearance.corner_roundness.min(100) as f32 / 100.0) * 18.0;
         glass.radii = CornerRadii::uniform(max_panel_r.clamp(0.0, 18.0));
     }
+
     let shadow_bmp =
         build_shadow_nine_grid_bgra(shadow_spec, surf_rect, glass.radii, edge, palette.accent);
     let bounds = shadow_spec.bounds_for(surf_rect, edge);
@@ -370,16 +387,14 @@ pub(crate) fn render_scene(
     let tint_color = tint_base.with_alpha((glass.props.tint_alpha * 255.0).round() as u8);
     canvas.fill_rounded_rect(surf_rect, glass.radii, tint_color);
 
-    // Smooth top specular veil clipped strictly to the glass surface SDF (no hard seam).
     let veil_top = Color::WHITE.with_alpha((glass.props.veil_alpha * 0.72 * 255.0).round() as u8);
     canvas.fill_rounded_rect_vertical_gradient(
-        surf_rect.inset(automata_shapes::Insets::uniform(1.0)),
+        surf_rect.inset(Insets::uniform(1.0)),
         glass.radii,
         veil_top,
         Color::TRANSPARENT,
     );
 
-    // Rim border.
     let rim_color = if palette.mode == ThemeMode::Light {
         palette.rim
     } else {
@@ -394,10 +409,37 @@ pub(crate) fn render_scene(
         );
     }
 
-    // Draw child nodes.
     for node in &scene.nodes {
-        let r = node.rect;
+        let hover_t = fx
+            .filter(|s| s.hover_id.as_deref() == Some(node.id.as_str()))
+            .map(|s| s.hover_amount)
+            .unwrap_or(0.0);
+        let press_t = fx
+            .filter(|s| s.press_id.as_deref() == Some(node.id.as_str()))
+            .map(|s| s.press_amount)
+            .unwrap_or(0.0);
+
+        let r = node.rect.offset(0.0, press_t * 1.5 - hover_t * 1.2);
         let center = r.center();
+
+        // Draw unified subtle hover pill on interactive nodes.
+        if hover_t > 0.01
+            && !matches!(
+                node.kind,
+                NodeKind::BarSurface
+                    | NodeKind::PanelSurface
+                    | NodeKind::PanelHeader
+                    | NodeKind::Divider
+                    | NodeKind::QrMatrix
+            )
+        {
+            canvas.fill_rounded_rect(
+                r,
+                CornerRadii::uniform(8.0_f32.min(r.height * 0.5)),
+                palette.surface_hover.scale_alpha(hover_t),
+            );
+        }
+
         match node.kind {
             NodeKind::BarSurface | NodeKind::PanelSurface => {}
             NodeKind::Divider => {
@@ -407,7 +449,6 @@ pub(crate) fn render_scene(
                 if node.active {
                     canvas.fill_rounded_rect(r, CornerRadii::uniform(8.0), palette.surface_hover);
                 }
-                // Crisp 4-square VOLATILE Start glyph.
                 let sz = 5.0_f32;
                 let gap = 2.0_f32;
                 let total = sz * 2.0 + gap;
@@ -443,7 +484,11 @@ pub(crate) fn render_scene(
                     r,
                     CornerRadii::uniform(r.height * 0.5),
                     1.0,
-                    palette.divider,
+                    if node.active {
+                        palette.accent.with_alpha(150)
+                    } else {
+                        palette.divider
+                    },
                 );
                 let mx = if scene.is_rtl {
                     r.right() - 14.0
@@ -531,7 +576,6 @@ pub(crate) fn render_scene(
                     CornerRadii::uniform(5.0),
                     ic_col,
                 );
-                // Highlight inner corner on tile icon.
                 canvas.fill_rounded_rect(
                     Rect::new(ix + 2.0, iy + 2.0, icon_sz - 4.0, icon_sz * 0.36),
                     CornerRadii::uniform(3.0),
@@ -551,7 +595,6 @@ pub(crate) fn render_scene(
                         palette.text_primary,
                     );
                 }
-                // Running indicator.
                 if node.indicator_count > 0
                     && cfg.appearance.indicator_style != IndicatorStyle::None
                 {
@@ -562,7 +605,7 @@ pub(crate) fn render_scene(
                     };
                     match cfg.appearance.indicator_style {
                         IndicatorStyle::Dots => {
-                            canvas.draw_circle(center.x, r.bottom() - 2.0, 2.0, ind_col)
+                            canvas.draw_circle(center.x, r.bottom() - 2.0, 2.0, ind_col);
                         }
                         IndicatorStyle::Lines => {
                             let lw = if node.active { 14.0 } else { 7.0 };
@@ -592,7 +635,6 @@ pub(crate) fn render_scene(
                         IndicatorStyle::None => {}
                     }
                 }
-                // Notification badge.
                 if node.badge_count > 0 && cfg.taskbar.notification_badges {
                     canvas.draw_circle(ix + icon_sz, iy, 5.5, palette.danger);
                 }
@@ -607,32 +649,42 @@ pub(crate) fn render_scene(
                 canvas.draw_circle(center.x, center.y, 4.5, col);
             }
             NodeKind::DynamicPill => {
+                let bg_alpha = if palette.mode == ThemeMode::Light {
+                    18
+                } else {
+                    92
+                };
+                let pill_border = if node.active {
+                    palette.amber.with_alpha(190)
+                } else {
+                    palette.accent.with_alpha(120)
+                };
                 canvas.fill_rounded_rect(
                     r,
                     CornerRadii::uniform(r.height * 0.5),
-                    Color::rgba(
-                        0,
-                        0,
-                        0,
-                        if palette.mode == ThemeMode::Light {
-                            18
-                        } else {
-                            92
-                        },
-                    ),
+                    Color::rgba(0, 0, 0, bg_alpha),
                 );
                 canvas.stroke_rounded_rect(
                     r,
                     CornerRadii::uniform(r.height * 0.5),
                     1.0,
-                    palette.accent.with_alpha(120),
+                    pill_border,
                 );
                 let dot_x = if scene.is_rtl {
                     r.right() - 11.0
                 } else {
                     r.left() + 11.0
                 };
-                canvas.draw_circle(dot_x, center.y, 3.2, palette.accent);
+                canvas.draw_circle(
+                    dot_x,
+                    center.y,
+                    3.2,
+                    if node.active {
+                        palette.amber
+                    } else {
+                        palette.accent
+                    },
+                );
                 let tx = if scene.is_rtl {
                     r.left() + 8.0
                 } else {
@@ -670,7 +722,6 @@ pub(crate) fn render_scene(
             }
             NodeKind::QuickSettingsButton => {
                 canvas.fill_rounded_rect(r, CornerRadii::uniform(8.0), palette.surface_hover);
-                // Three miniature crisp status indicators (Wi-Fi dot, audio bar, battery pill).
                 canvas.draw_circle(center.x - 16.0, center.y, 3.0, palette.text_primary);
                 canvas.fill_rounded_rect(
                     Rect::new(center.x - 4.0, center.y - 5.0, 3.0, 10.0),
@@ -780,6 +831,27 @@ pub(crate) fn render_scene(
                     );
                 }
             }
+            NodeKind::Button => {
+                let bg = if node.active {
+                    palette.accent
+                } else {
+                    palette.surface_hover
+                };
+                let tc = if node.active {
+                    palette.accent_text
+                } else {
+                    palette.text_primary
+                };
+                canvas.fill_rounded_rect(r, CornerRadii::uniform(7.0), bg);
+                canvas.stroke_rounded_rect(r, CornerRadii::uniform(7.0), 1.0, palette.divider);
+                canvas.draw_text(
+                    &node.label,
+                    (r.left() + 10.0) as i32,
+                    (center.y - 3.5) as i32,
+                    1,
+                    tc,
+                );
+            }
             NodeKind::Toggle => {
                 let bg = if node.active {
                     palette.accent
@@ -820,7 +892,7 @@ pub(crate) fn render_scene(
                 );
                 canvas.draw_text(
                     &node.secondary,
-                    (r.right() - 48.0) as i32,
+                    (r.right() - 56.0) as i32,
                     (r.top() + 10.0) as i32,
                     1,
                     palette.text_secondary,
@@ -861,9 +933,36 @@ pub(crate) fn render_scene(
                     tc,
                 );
             }
+            NodeKind::QrMatrix => {
+                canvas.fill_rounded_rect(r, CornerRadii::uniform(12.0), Color::WHITE);
+                if let Ok(qr) = QrCode::encode_text(&node.label) {
+                    let quiet = 2usize;
+                    let total_modules = (qr.size + quiet * 2) as f32;
+                    let cell = (r.width.min(r.height) / total_modules).floor().max(1.0);
+                    let used = cell * total_modules;
+                    let ox = r.x + (r.width - used) * 0.5;
+                    let oy = r.y + (r.height - used) * 0.5;
+                    for my in 0..qr.size {
+                        for mx in 0..qr.size {
+                            if qr.get(mx, my) {
+                                canvas.draw_rect(
+                                    Rect::new(
+                                        ox + (mx + quiet) as f32 * cell,
+                                        oy + (my + quiet) as f32 * cell,
+                                        cell,
+                                        cell,
+                                    ),
+                                    Color::BLACK,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
+    canvas.scale_all_alpha(master_alpha);
     canvas
 }
 

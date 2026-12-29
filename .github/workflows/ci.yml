@@ -21,7 +21,7 @@ jobs:
             os: windows-latest
             run_tests: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -46,7 +46,7 @@ jobs:
           .\target\${{ matrix.target }}\fast\volatile.exe --render settings-look look.png
       - name: Upload preview renders
         if: matrix.run_tests
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: volatile-renders-x64
           path: |
@@ -55,7 +55,7 @@ jobs:
             out-ar.png
             look.png
       - name: Upload volatile.exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: volatile-${{ matrix.target }}
           path: target/${{ matrix.target }}/fast/volatile.exe

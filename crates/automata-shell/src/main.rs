@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+mod animator;
 mod canvas;
 mod cli;
 mod font;
 mod jobs;
 mod layout;
+mod panels;
 mod png;
 mod state;
 
@@ -93,10 +95,15 @@ mod tests {
                     &cfg,
                     &loc,
                     &[],
-                    0,
-                    false,
-                    "20:40",
-                    "29 Dec",
+                    layout::BarDynamic {
+                        active_desktop: 0,
+                        is_rtl: false,
+                        time_text: "20:40",
+                        date_text: "29 Dec",
+                        pill_override: None,
+                        greeting_key: "pill.greeting.afternoon",
+                        has_active_timer: false,
+                    },
                 );
                 let screen = Rect::new(0.0, 0.0, sw as f32, sh as f32);
                 assert!(scene.bar_rect.left() >= screen.left() - 0.5);
@@ -141,13 +148,33 @@ mod tests {
             &cfg,
             &loc,
             &[],
-            0,
-            false,
-            "20:40",
-            "29 Dec",
+            layout::BarDynamic {
+                active_desktop: 0,
+                is_rtl: false,
+                time_text: "20:40",
+                date_text: "29 Dec",
+                pill_override: None,
+                greeting_key: "pill.greeting.afternoon",
+                has_active_timer: false,
+            },
         );
-        let rtl =
-            layout::compute_bar_scene("bar", 1280, 88, &cfg, &loc, &[], 0, true, "20:40", "29 Dec");
+        let rtl = layout::compute_bar_scene(
+            "bar",
+            1280,
+            88,
+            &cfg,
+            &loc,
+            &[],
+            layout::BarDynamic {
+                active_desktop: 0,
+                is_rtl: true,
+                time_text: "20:40",
+                date_text: "29 Dec",
+                pill_override: None,
+                greeting_key: "pill.greeting.afternoon",
+                has_active_timer: false,
+            },
+        );
         let s_ltr = ltr.nodes.iter().find(|n| n.id == "start").unwrap();
         let s_rtl = rtl.nodes.iter().find(|n| n.id == "start").unwrap();
         assert!(s_ltr.rect.left() < ltr.bar_rect.center().x);
@@ -201,5 +228,48 @@ mod tests {
         assert_eq!(&bytes[12..16], b"IHDR");
         assert!(bytes.windows(4).any(|w| w == b"IDAT"));
         assert!(bytes.windows(4).any(|w| w == b"IEND"));
+    }
+
+    #[test]
+    fn animator_settles_and_respects_instant_mode() {
+        let mut anim = animator::ShellAnimator::new(automata_motion::MotionPolicy::full());
+        anim.set_hover(Some("start".into()));
+        assert!(anim.is_animating());
+        for _ in 0..180 {
+            anim.step(1.0 / 60.0);
+        }
+        assert!(!anim.is_animating());
+
+        let mut instant = animator::ShellAnimator::new(automata_motion::MotionPolicy::instant());
+        instant.set_panel_open(true);
+        instant.step(0.016);
+        assert!(!instant.is_animating());
+        assert!((instant.snapshot().panel_progress - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn interactive_settings_and_start_search_work() {
+        let mut cfg = Config::default();
+        assert!(panels::apply_setting_interaction(
+            &mut cfg,
+            "appearance.bar_opacity",
+            0.5
+        ));
+        assert_eq!(cfg.appearance.bar_opacity, 50);
+        assert!(panels::apply_setting_interaction(
+            &mut cfg,
+            "shadow.glow",
+            0.0
+        ));
+        assert!(cfg.shadow.glow);
+        panels::reset_page(&mut cfg, automata_core::SettingsPage::Appearance);
+        assert_eq!(cfg.appearance.bar_opacity, 84);
+        assert!(!cfg.shadow.glow);
+
+        let today = automata_core::SimpleDate::new(2026, 12, 29).unwrap();
+        let calc = panels::eval_start_search("12 * 12", today);
+        assert_eq!(calc.calc_text.as_deref(), Some("= 144"));
+        let timer = panels::eval_start_search("15m tea", today);
+        assert_eq!(timer.timer_secs, Some((900, "tea".into())));
     }
 }

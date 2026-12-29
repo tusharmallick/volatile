@@ -1,24 +1,38 @@
-//! Application state, catalog loading, config loading/saving, and offline
-//! render entry point for VOLATILE.
+//! Application state, catalog loading, config persistence, live dual-window
+//! interactive shell loop (minute clock, WinEvent tracking, spring animations,
+//! Start/Widgets/Quick Settings/Clock/Clipboard/editable Settings), and offline
+//! renderer for VOLATILE.
 
 use std::path::PathBuf;
 
-use automata_core::{Catalog, Config, Localizer, ProfileManager, WindowInfo, catalog_filename};
+use automata_core::{
+    Catalog, Config, Localizer, SettingsPage, SimpleDate, WindowInfo, catalog_filename,
+};
 use automata_motion::MotionPolicy;
 use automata_platform::{
-    AppPaths, ClipboardStore, OverlayCommand, OverlayEvent, OverlayFrame, RecoveryState,
-    active_high_contrast_palette, enumerate_monitors, enumerate_windows, is_left_mouse_down,
-    open_safe_uri, prefers_reduced_motion, query_tablet_posture, restore_native_taskbars,
-    run_layered_overlay, system_uses_light_theme, windows_accent_color,
+    AppPaths, ClipboardStore, LocalClockSnapshot, OverlayEvent, OverlayFrame, OverlayOutput,
+    PopupUpdate, RecoveryState, activate_window, active_high_contrast_palette, enumerate_monitors,
+    enumerate_windows, get_master_volume, launch_app, minimize_window, open_network_settings,
+    open_safe_uri, open_sound_settings, prefers_reduced_motion, query_network_status,
+    query_tablet_posture, read_clipboard_text, restore_native_taskbars, run_layered_overlay,
+    set_master_mute, set_master_volume, system_uses_light_theme, windows_accent_color,
+    write_clipboard_text,
 };
 use automata_shapes::{Color, Palette, ThemeMode, generate_palette};
 
-use crate::canvas::render_scene;
+use crate::animator::ShellAnimator;
+use crate::canvas::{render_scene, render_scene_fx};
 use crate::cli::RenderArgs;
-use crate::layout::{ViewScene, compute_bar_scene, compute_panel_scene};
+use crate::layout::{
+    BarDynamic, PanelContext, ViewScene, compute_bar_scene, compute_panel_scene,
+    compute_panel_scene_with_ctx,
+};
+use crate::panels::{
+    ActivePanel, ActiveTimer, START_APPS, TodoItem, apply_setting_interaction, build_clipboard_qr,
+    eval_start_search, load_todos, page_from_slug, reset_page, save_config, save_todos, unix_now_s,
+};
 use crate::png::write_rgba_png;
 
-/// Loads a translation catalog from `src/lang/<code>.txt`, with English fallback.
 pub(crate) fn load_localizer(code: &str) -> Localizer {
     let candidates = [
         PathBuf::from("src").join("lang"),
@@ -72,8 +86,6 @@ pub(crate) fn build_palette(
     generate_palette(accent, mode, hc_active.as_ref())
 }
 
-/// Runs deterministic offline rendering (`--render <view> <out.png> [light] [rtl] [lang]`)
-/// without requiring an active Explorer taskbar or interactive shell.
 pub(crate) fn run_offline_render(args: &RenderArgs) -> Result<(), String> {
     let mut cfg = Config::default();
     if let Some(ref lang) = args.lang {
@@ -92,10 +104,15 @@ pub(crate) fn run_offline_render(args: &RenderArgs) -> Result<(), String> {
             &cfg,
             &loc,
             &sample_windows,
-            0,
-            is_rtl,
-            "20:40",
-            "29 Dec",
+            BarDynamic {
+                active_desktop: 0,
+                is_rtl,
+                time_text: "20:40",
+                date_text: "29 Dec",
+                pill_override: None,
+                greeting_key: "pill.greeting.afternoon",
+                has_active_timer: false,
+            },
         );
         (1280, 88, sc)
     } else {
@@ -125,7 +142,6 @@ pub(crate) fn run_offline_render(args: &RenderArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// Restores native Windows taskbars and clears persisted recovery state.
 pub(crate) fn run_restore() -> Result<(), String> {
     let paths = AppPaths::discover();
     let mut rec = RecoveryState::load(&paths.recovery_file);
@@ -137,10 +153,617 @@ pub(crate) fn run_restore() -> Result<(), String> {
     Ok(())
 }
 
-/// Runs the live interactive shell overlay.
-///
-/// In `--try` safe mode: never hides Explorer's taskbar, never registers a
-/// conflicting AppBar, and never captures global hotkeys.
+struct LiveShell {
+    paths: AppPaths,
+    cfg: Config,
+    loc: Localizer,
+    palette: Palette,
+    animator: ShellAnimator,
+    clock: LocalClockSnapshot,
+    windows: Vec<WindowInfo>,
+    screen_w: u32,
+    screen_h: u32,
+    bar_h: u32,
+    active_panel: Option<ActivePanel>,
+    bar_scene: ViewScene,
+    popup_scene: Option<ViewScene>,
+    start_query: String,
+    todos: Vec<TodoItem>,
+    clip: ClipboardStore,
+    clip_qr_text: Option<String>,
+    active_timer: Option<ActiveTimer>,
+    cal_year: i32,
+    cal_month: u8,
+    status_note: String,
+    volume_pct: u8,
+    muted: bool,
+    net_connected: bool,
+    net_label: String,
+}
+
+impl LiveShell {
+    fn is_rtl(&self) -> bool {
+        match self.cfg.accessibility.rtl_override {
+            automata_core::RtlOverride::Auto => self.loc.is_rtl(),
+            automata_core::RtlOverride::Ltr => false,
+            automata_core::RtlOverride::Rtl => true,
+        }
+    }
+
+    fn refresh_theme_and_locale(&mut self) {
+        self.loc = load_localizer(&self.cfg.language);
+        let light = match self.cfg.appearance.theme {
+            automata_core::ConfigTheme::Light => true,
+            automata_core::ConfigTheme::Dark => false,
+            automata_core::ConfigTheme::System => system_uses_light_theme(),
+        };
+        let hc = active_high_contrast_palette();
+        self.palette = build_palette(&self.cfg, Some(light), hc);
+        let policy = MotionPolicy::from_flags(
+            self.cfg.accessibility.animations_enabled,
+            self.cfg.accessibility.reduced_motion || prefers_reduced_motion(),
+        );
+        self.animator.set_policy(policy);
+    }
+
+    fn bar_y(&self) -> i32 {
+        (self.screen_h as i32) - (self.bar_h as i32) - 4
+    }
+
+    fn render_bar(&mut self) -> OverlayFrame {
+        let time_txt = self.clock.time_hh_mm();
+        let date_txt = self.clock.short_date_label();
+        let timer_str = self
+            .active_timer
+            .as_ref()
+            .filter(|t| t.remaining_secs() > 0)
+            .map(ActiveTimer::format_pill);
+        let has_timer = timer_str.is_some();
+        if !has_timer {
+            self.active_timer = None;
+        }
+        let scene = compute_bar_scene(
+            "bar",
+            self.screen_w,
+            self.bar_h,
+            &self.cfg,
+            &self.loc,
+            &self.windows,
+            BarDynamic {
+                active_desktop: 0,
+                is_rtl: self.is_rtl(),
+                time_text: &time_txt,
+                date_text: &date_txt,
+                pill_override: timer_str.as_deref(),
+                greeting_key: self.clock.greeting_key(),
+                has_active_timer: has_timer,
+            },
+        );
+        let fx = self.animator.snapshot();
+        let canvas = render_scene_fx(&scene, &self.cfg, &self.palette, false, Some(&fx), 1.0);
+        self.bar_scene = scene;
+        OverlayFrame {
+            x: 0,
+            y: self.bar_y(),
+            width: self.screen_w,
+            height: self.bar_h,
+            rgba: canvas.rgba,
+        }
+    }
+
+    fn popup_dimensions(panel: ActivePanel) -> (u32, u32) {
+        match panel {
+            ActivePanel::Settings(_) => (880, 540),
+            ActivePanel::Start => (680, 440),
+            ActivePanel::Widgets => (720, 460),
+            ActivePanel::QuickSettings => (560, 420),
+            ActivePanel::Clock => (620, 440),
+            ActivePanel::Clipboard => (620, 460),
+        }
+    }
+
+    fn render_popup(&mut self) -> PopupUpdate {
+        let Some(panel) = self.active_panel else {
+            self.popup_scene = None;
+            return PopupUpdate::Hide;
+        };
+        let fx = self.animator.snapshot();
+        let alpha = fx.panel_progress.clamp(0.05, 1.0);
+        let slide_px = ((1.0 - fx.panel_progress) * 18.0).round() as i32;
+
+        let (pw, ph) = Self::popup_dimensions(panel);
+        let pw = pw.min(self.screen_w.saturating_sub(24)).max(320);
+        let ph = ph
+            .min(self.screen_h.saturating_sub(self.bar_h + 28))
+            .max(240);
+        let px = ((self.screen_w as i32 - pw as i32) / 2).max(8);
+        let py = (self.bar_y() - ph as i32 - 8 + slide_px).max(8);
+
+        let clip_items: Vec<(u64, String, bool)> = self
+            .clip
+            .entries
+            .iter()
+            .take(6)
+            .map(|e| {
+                let preview: String = e.text.replace('\n', " ").chars().take(54).collect();
+                (e.id, preview, e.pinned)
+            })
+            .collect();
+        let ctx = PanelContext {
+            today: self.clock.date(),
+            cal_year: self.cal_year,
+            cal_month: self.cal_month,
+            start_query: &self.start_query,
+            todos: &self.todos,
+            volume_pct: self.volume_pct,
+            muted: self.muted,
+            net_connected: self.net_connected,
+            net_label: &self.net_label,
+            clipboard_items: &clip_items,
+            clipboard_qr_text: self.clip_qr_text.as_deref(),
+            active_timer: self.active_timer.as_ref(),
+            status_note: &self.status_note,
+        };
+        let scene = compute_panel_scene_with_ctx(
+            &panel.view_slug(),
+            pw,
+            ph,
+            &self.cfg,
+            &self.loc,
+            self.is_rtl(),
+            &ctx,
+        );
+        let canvas = render_scene_fx(&scene, &self.cfg, &self.palette, false, Some(&fx), alpha);
+        self.popup_scene = Some(scene);
+        PopupUpdate::Show {
+            frame: OverlayFrame {
+                x: px,
+                y: py,
+                width: pw,
+                height: ph,
+                rgba: canvas.rgba,
+            },
+            focus: matches!(panel, ActivePanel::Start | ActivePanel::Settings(_)),
+        }
+    }
+
+    fn toggle_panel(&mut self, panel: ActivePanel) {
+        if self.active_panel == Some(panel) {
+            self.active_panel = None;
+            self.animator.set_panel_open(false);
+            self.status_note.clear();
+            return;
+        }
+        self.status_note.clear();
+        self.clip_qr_text = None;
+        // On-demand platform reads strictly when opening the relevant popup (zero idle polling).
+        match panel {
+            ActivePanel::QuickSettings => {
+                if let Ok((v, m)) = get_master_volume() {
+                    self.volume_pct = (v * 100.0).round().clamp(0.0, 100.0) as u8;
+                    self.muted = m;
+                }
+                let net = query_network_status();
+                self.net_connected = net.connected;
+                self.net_label = if net.internet_access {
+                    "Internet".into()
+                } else if net.connected {
+                    "Connected".into()
+                } else {
+                    "Offline".into()
+                };
+            }
+            ActivePanel::Clipboard => {
+                if self.cfg.clipboard.enabled
+                    && let Some(txt) = read_clipboard_text()
+                    && self.clip.push_text(&txt, "text", unix_now_s())
+                {
+                    let _ = self.clip.save(&self.paths.clipboard_file);
+                }
+            }
+            ActivePanel::Clock => {
+                let d = self.clock.date();
+                self.cal_year = d.year;
+                self.cal_month = d.month;
+            }
+            _ => {}
+        }
+        self.active_panel = Some(panel);
+        self.animator.set_panel_open(true);
+    }
+
+    fn persist_cfg(&mut self) {
+        match save_config(&self.paths.config_file, &self.cfg) {
+            Ok(()) => self.status_note = "Saved".into(),
+            Err(e) => self.status_note = format!("Save err: {e}"),
+        }
+    }
+
+    fn handle_event(&mut self, ev: OverlayEvent) -> OverlayOutput {
+        let mut out = OverlayOutput::default();
+        let mut dirty_bar = false;
+        let mut dirty_popup = false;
+
+        match ev {
+            OverlayEvent::MouseMove { x, y } => {
+                let next = self
+                    .bar_scene
+                    .hit_test(x as f32, y as f32)
+                    .map(|n| n.id.clone());
+                self.animator.set_hover(next);
+                dirty_bar = true;
+            }
+            OverlayEvent::PopupMouseMove { x, y } => {
+                if let Some(ref sc) = self.popup_scene {
+                    let next = sc.hit_test(x as f32, y as f32).map(|n| n.id.clone());
+                    self.animator.set_hover(next);
+                    dirty_popup = true;
+                }
+            }
+            OverlayEvent::LeftClick { x, y } => {
+                let hit_id = self
+                    .bar_scene
+                    .hit_test(x as f32, y as f32)
+                    .map(|n| n.id.clone());
+                if let Some(id) = hit_id {
+                    self.animator.trigger_press(id.clone());
+                    dirty_bar = true;
+                    match id.as_str() {
+                        "start" | "search" => {
+                            self.toggle_panel(ActivePanel::Start);
+                            dirty_popup = true;
+                        }
+                        "widgets" => {
+                            self.toggle_panel(ActivePanel::Widgets);
+                            dirty_popup = true;
+                        }
+                        "quick-settings" => {
+                            self.toggle_panel(ActivePanel::QuickSettings);
+                            dirty_popup = true;
+                        }
+                        "clipboard" => {
+                            self.toggle_panel(ActivePanel::Clipboard);
+                            dirty_popup = true;
+                        }
+                        "clock" | "pill" => {
+                            self.toggle_panel(ActivePanel::Clock);
+                            dirty_popup = true;
+                        }
+                        "show-desktop" => {
+                            let _ = restore_native_taskbars();
+                        }
+                        other if other.starts_with("app:") => {
+                            let app_id = &other[4..];
+                            if let Some(pin) = self
+                                .cfg
+                                .pinned_apps
+                                .iter()
+                                .find(|p| p.id == app_id)
+                                .cloned()
+                            {
+                                if let Some(win) = self.windows.iter().find(|w| {
+                                    w.exe_name.eq_ignore_ascii_case(&pin.executable)
+                                        || w.app_id.eq_ignore_ascii_case(&pin.id)
+                                }) {
+                                    if win.active {
+                                        minimize_window(win.hwnd);
+                                    } else {
+                                        activate_window(win.hwnd);
+                                    }
+                                } else {
+                                    let _ = launch_app(&pin.executable);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            OverlayEvent::RightClick { .. } => {
+                self.toggle_panel(ActivePanel::Settings(SettingsPage::Appearance));
+                dirty_popup = true;
+            }
+            OverlayEvent::PopupLeftClick { x, y } => {
+                let hit = self
+                    .popup_scene
+                    .as_ref()
+                    .and_then(|sc| sc.hit_test(x as f32, y as f32).cloned());
+                if let Some(node) = hit {
+                    self.animator.trigger_press(node.id.clone());
+                    let ratio = if node.rect.width > 1.0 {
+                        ((x as f32 - (node.rect.x + 14.0)) / (node.rect.width - 28.0).max(1.0))
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    match node.id.as_str() {
+                        "panel:close" => {
+                            self.active_panel = None;
+                            self.animator.set_panel_open(false);
+                            dirty_popup = true;
+                        }
+                        "settings:reset" => {
+                            if let Some(ActivePanel::Settings(p)) = self.active_panel {
+                                reset_page(&mut self.cfg, p);
+                                self.refresh_theme_and_locale();
+                                self.persist_cfg();
+                                dirty_bar = true;
+                                dirty_popup = true;
+                            }
+                        }
+                        s if s.starts_with("sidebar:") => {
+                            let page = page_from_slug(&s[8..]);
+                            self.active_panel = Some(ActivePanel::Settings(page));
+                            dirty_popup = true;
+                        }
+                        s if s.starts_with("setting:") => {
+                            let key = &s[8..];
+                            if apply_setting_interaction(&mut self.cfg, key, ratio) {
+                                self.refresh_theme_and_locale();
+                                self.persist_cfg();
+                                dirty_bar = true;
+                                dirty_popup = true;
+                            }
+                        }
+                        "start:open-settings" | "qs:open-settings" => {
+                            self.active_panel =
+                                Some(ActivePanel::Settings(SettingsPage::Appearance));
+                            dirty_popup = true;
+                        }
+                        "start:calc" => {
+                            let eval = eval_start_search(&self.start_query, self.clock.date());
+                            if let Some(txt) = eval.calc_text {
+                                let clean = txt.trim_start_matches("= ").to_string();
+                                let _ = write_clipboard_text(&clean);
+                                self.status_note = "Copied!".into();
+                                dirty_popup = true;
+                            }
+                        }
+                        "start:timer" => {
+                            let eval = eval_start_search(&self.start_query, self.clock.date());
+                            if let Some((secs, label)) = eval.timer_secs {
+                                self.active_timer = Some(ActiveTimer {
+                                    label,
+                                    end_unix_s: unix_now_s() + secs,
+                                });
+                                self.start_query.clear();
+                                self.active_panel = Some(ActivePanel::Clock);
+                                dirty_bar = true;
+                                dirty_popup = true;
+                            }
+                        }
+                        s if s.starts_with("launch:") => {
+                            let _ = launch_app(&s[7..]);
+                            self.active_panel = None;
+                            dirty_popup = true;
+                        }
+                        "qs:wifi" => {
+                            let _ = open_network_settings("wifi");
+                        }
+                        "qs:bluetooth" => {
+                            let _ = open_network_settings("bluetooth");
+                        }
+                        "qs:vpn" => {
+                            let _ = open_network_settings("vpn");
+                        }
+                        "qs:hotspot" => {
+                            let _ = open_network_settings("hotspot");
+                        }
+                        "qs:airplane" => {
+                            let _ = open_network_settings("airplane");
+                        }
+                        "qs:nightlight" => {
+                            let _ = open_network_settings("nightlight");
+                        }
+                        "qs:sound-settings" => {
+                            let _ = open_sound_settings();
+                        }
+                        "qs:dark_mode" => {
+                            self.cfg.appearance.theme =
+                                if self.cfg.appearance.theme == automata_core::ConfigTheme::Dark {
+                                    automata_core::ConfigTheme::Light
+                                } else {
+                                    automata_core::ConfigTheme::Dark
+                                };
+                            self.refresh_theme_and_locale();
+                            self.persist_cfg();
+                            dirty_bar = true;
+                            dirty_popup = true;
+                        }
+                        "qs:calm_mode" => {
+                            self.cfg.calm_mode = !self.cfg.calm_mode;
+                            self.persist_cfg();
+                            dirty_popup = true;
+                        }
+                        "qs:mute" => {
+                            let next = !self.muted;
+                            if set_master_mute(next).is_ok() {
+                                self.muted = next;
+                            }
+                            dirty_popup = true;
+                        }
+                        "qs:volume" => {
+                            let vol = ratio.clamp(0.0, 1.0);
+                            if set_master_volume(vol).is_ok() {
+                                self.volume_pct = (vol * 100.0).round() as u8;
+                                self.muted = false;
+                            }
+                            dirty_popup = true;
+                        }
+                        "widget:todo-cycle" => {
+                            if let Some(first_open) = self.todos.iter_mut().find(|t| !t.done) {
+                                first_open.done = true;
+                            } else {
+                                for t in &mut self.todos {
+                                    t.done = false;
+                                }
+                            }
+                            save_todos(&self.paths.notes_file, &self.todos);
+                            dirty_popup = true;
+                        }
+                        "cal:prev" => {
+                            let prev = SimpleDate::new(self.cal_year, self.cal_month, 1)
+                                .unwrap_or(self.clock.date())
+                                .add_months(-1);
+                            self.cal_year = prev.year;
+                            self.cal_month = prev.month;
+                            dirty_popup = true;
+                        }
+                        "cal:next" => {
+                            let next = SimpleDate::new(self.cal_year, self.cal_month, 1)
+                                .unwrap_or(self.clock.date())
+                                .add_months(1);
+                            self.cal_year = next.year;
+                            self.cal_month = next.month;
+                            dirty_popup = true;
+                        }
+                        "cal:clear-timer" => {
+                            self.active_timer = None;
+                            dirty_bar = true;
+                            dirty_popup = true;
+                        }
+                        "clip:qr" => {
+                            if self.clip_qr_text.is_some() {
+                                self.clip_qr_text = None;
+                            } else if let Some(first) = self.clip.entries.first()
+                                && build_clipboard_qr(&first.text).is_some()
+                            {
+                                self.clip_qr_text = Some(first.text.clone());
+                            }
+                            dirty_popup = true;
+                        }
+                        "clip:clear" => {
+                            self.clip.entries.clear();
+                            self.clip_qr_text = None;
+                            let _ = self.clip.save(&self.paths.clipboard_file);
+                            dirty_popup = true;
+                        }
+                        s if s.starts_with("clip:copy:") => {
+                            if let Ok(cid) = s[10..].parse::<u64>()
+                                && let Some(entry) = self.clip.entries.iter().find(|e| e.id == cid)
+                            {
+                                let _ = write_clipboard_text(&entry.text);
+                                self.status_note = "Copied!".into();
+                                dirty_popup = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            OverlayEvent::Wheel { delta } | OverlayEvent::PopupWheel { delta } => {
+                if self.active_panel == Some(ActivePanel::QuickSettings)
+                    || self.cfg.taskbar.scroll_on_volume
+                {
+                    let step = if delta > 0 { 4i32 } else { -4i32 };
+                    let next = (self.volume_pct as i32 + step).clamp(0, 100) as u8;
+                    if set_master_volume(next as f32 / 100.0).is_ok() {
+                        self.volume_pct = next;
+                        dirty_popup = self.active_panel == Some(ActivePanel::QuickSettings);
+                    }
+                }
+            }
+            OverlayEvent::KeyDown { vk } => match vk {
+                0x1B => {
+                    if self.active_panel.is_some() {
+                        self.active_panel = None;
+                        self.animator.set_panel_open(false);
+                        dirty_popup = true;
+                    } else {
+                        out.quit = true;
+                    }
+                }
+                0x08 if self.active_panel == Some(ActivePanel::Start) => {
+                    self.start_query.pop();
+                    dirty_popup = true;
+                }
+                0x0D if self.active_panel == Some(ActivePanel::Start) => {
+                    let eval = eval_start_search(&self.start_query, self.clock.date());
+                    if let Some((secs, label)) = eval.timer_secs {
+                        self.active_timer = Some(ActiveTimer {
+                            label,
+                            end_unix_s: unix_now_s() + secs,
+                        });
+                        self.start_query.clear();
+                        self.active_panel = Some(ActivePanel::Clock);
+                        dirty_bar = true;
+                        dirty_popup = true;
+                    } else if let Some(txt) = eval.calc_text {
+                        let clean = txt.trim_start_matches("= ").to_string();
+                        let _ = write_clipboard_text(&clean);
+                        self.status_note = "Copied!".into();
+                        dirty_popup = true;
+                    } else if let Some(&idx) = eval.app_indices.first() {
+                        let _ = launch_app(START_APPS[idx].target);
+                        self.start_query.clear();
+                        self.active_panel = None;
+                        dirty_popup = true;
+                    }
+                }
+                _ => {}
+            },
+            OverlayEvent::CharInput { ch } => {
+                if self.active_panel == Some(ActivePanel::Start)
+                    && !ch.is_control()
+                    && self.start_query.len() < 64
+                {
+                    self.start_query.push(ch);
+                    dirty_popup = true;
+                }
+            }
+            OverlayEvent::ClockTick => {
+                self.clock = LocalClockSnapshot::now();
+                out.next_clock_tick_ms = Some(self.clock.ms_until_next_minute());
+                dirty_bar = true;
+                if self.active_panel == Some(ActivePanel::Clock) {
+                    dirty_popup = true;
+                }
+            }
+            OverlayEvent::AnimationTick => {
+                if self.animator.step(1.0 / 60.0) {
+                    dirty_bar = true;
+                    if self.active_panel.is_some() {
+                        dirty_popup = true;
+                    }
+                }
+            }
+            OverlayEvent::WindowsChanged => {
+                self.windows = enumerate_windows();
+                dirty_bar = true;
+            }
+            OverlayEvent::DisplayChanged => {
+                let mons = enumerate_monitors();
+                if let Some(m) = mons.iter().find(|m| m.is_primary).or_else(|| mons.first()) {
+                    self.screen_w = m.bounds.width.max(640.0) as u32;
+                    self.screen_h = m.bounds.height.max(480.0) as u32;
+                    dirty_bar = true;
+                    if self.active_panel.is_some() {
+                        dirty_popup = true;
+                    }
+                }
+            }
+            OverlayEvent::ExplorerRestarted => {
+                let _ = restore_native_taskbars();
+            }
+            OverlayEvent::CloseRequested => {
+                out.quit = true;
+            }
+            OverlayEvent::PopupRightClick { .. } => {
+                let _ = open_safe_uri("ms-settings:");
+            }
+        }
+
+        if dirty_bar {
+            out.bar = Some(self.render_bar());
+        }
+        if dirty_popup {
+            out.popup = Some(self.render_popup());
+        }
+        out.want_animation_timer = self.animator.is_animating();
+        out
+    }
+}
+
 pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
     let paths = AppPaths::discover();
     let _ = paths.ensure_dirs();
@@ -156,11 +779,6 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
     let _ = recovery.save(&paths.recovery_file);
 
     let loc = load_localizer(&cfg.language);
-    let is_rtl = match cfg.accessibility.rtl_override {
-        automata_core::RtlOverride::Auto => loc.is_rtl(),
-        automata_core::RtlOverride::Ltr => false,
-        automata_core::RtlOverride::Rtl => true,
-    };
     let light = match cfg.appearance.theme {
         automata_core::ConfigTheme::Light => true,
         automata_core::ConfigTheme::Dark => false,
@@ -168,7 +786,7 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
     };
     let hc = active_high_contrast_palette();
     let palette = build_palette(&cfg, Some(light), hc);
-    let _motion = MotionPolicy::from_flags(
+    let motion = MotionPolicy::from_flags(
         cfg.accessibility.animations_enabled,
         cfg.accessibility.reduced_motion || prefers_reduced_motion(),
     );
@@ -180,12 +798,13 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
         },
     );
     let _posture = query_tablet_posture();
-    let _profile_mgr = ProfileManager::new();
-    let _clip = ClipboardStore::new(
+
+    let mut clip = ClipboardStore::new(
         cfg.clipboard.encrypt_at_rest,
         cfg.clipboard.skip_secrets,
         cfg.clipboard.max_items as usize,
     );
+    let _ = clip.load(&paths.clipboard_file);
 
     if safe_mode {
         println!("{}", loc.t("mode.safe_banner"));
@@ -207,65 +826,63 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
     let screen_h = primary
         .map(|m| m.bounds.height.max(480.0) as u32)
         .unwrap_or(720);
-    let overlay_h = 84u32;
-    let overlay_y = (screen_h as i32) - (overlay_h as i32) - 4;
+    let bar_h = 84u32;
 
+    let clock = LocalClockSnapshot::now();
+    let initial_clock_delay = clock.ms_until_next_minute();
     let windows = enumerate_windows();
-    let scene = compute_bar_scene(
-        "bar", screen_w, overlay_h, &cfg, &loc, &windows, 0, is_rtl, "20:40", "29 Dec",
-    );
-    let canvas = render_scene(&scene, &cfg, &palette, false);
-    let initial = OverlayFrame {
-        x: 0,
-        y: overlay_y,
-        width: screen_w,
-        height: overlay_h,
-        rgba: canvas.rgba,
-    };
+    let (vol, muted) = get_master_volume().unwrap_or((0.5, false));
+    let net = query_network_status();
+    let todos = load_todos(&paths.notes_file);
 
-    let mut cur_scene: ViewScene = scene;
-    let res = run_layered_overlay(initial, move |ev, frame| match ev {
-        OverlayEvent::KeyDown { vk: 0x1B } | OverlayEvent::CloseRequested => OverlayCommand::Quit,
-        OverlayEvent::LeftClick { x, y } => {
-            if let Some(hit) = cur_scene.hit_test(x as f32, y as f32) {
-                match hit.id.as_str() {
-                    "settings" => {
-                        let _ = open_safe_uri("ms-settings:");
-                    }
-                    "quick-settings" => {
-                        let _ = open_safe_uri("ms-settings:network");
-                    }
-                    _ => {}
-                }
-            }
-            let _ = is_left_mouse_down();
-            OverlayCommand::Continue
-        }
-        OverlayEvent::ExplorerRestarted => {
-            let _ = restore_native_taskbars();
-            OverlayCommand::Continue
-        }
-        OverlayEvent::DisplayChanged => {
-            let mons = enumerate_monitors();
-            if let Some(m) = mons.iter().find(|m| m.is_primary).or_else(|| mons.first()) {
-                let nw = m.bounds.width.max(640.0) as u32;
-                let wins = enumerate_windows();
-                cur_scene = compute_bar_scene(
-                    "bar", nw, overlay_h, &cfg, &loc, &wins, 0, is_rtl, "20:40", "29 Dec",
-                );
-                let c = render_scene(&cur_scene, &cfg, &palette, false);
-                frame.width = nw;
-                frame.height = overlay_h;
-                frame.y = (m.bounds.height as i32) - (overlay_h as i32) - 4;
-                frame.rgba = c.rgba;
-                return OverlayCommand::Redraw;
-            }
-            OverlayCommand::Continue
-        }
-        _ => OverlayCommand::Continue,
+    let mut shell = LiveShell {
+        paths: paths.clone(),
+        cfg: cfg.clone(),
+        loc,
+        palette,
+        animator: ShellAnimator::new(motion),
+        clock,
+        windows,
+        screen_w,
+        screen_h,
+        bar_h,
+        active_panel: None,
+        bar_scene: ViewScene {
+            view_name: "bar".into(),
+            width: screen_w,
+            height: bar_h,
+            edge: cfg.layout.edge,
+            is_rtl: false,
+            bar_rect: automata_shapes::Rect::ZERO,
+            nodes: Vec::new(),
+            truncations: Vec::new(),
+        },
+        popup_scene: None,
+        start_query: String::new(),
+        todos,
+        clip,
+        clip_qr_text: None,
+        active_timer: None,
+        cal_year: clock.year,
+        cal_month: clock.month,
+        status_note: String::new(),
+        volume_pct: (vol * 100.0).round() as u8,
+        muted,
+        net_connected: net.connected,
+        net_label: if net.internet_access {
+            "Internet".into()
+        } else if net.connected {
+            "Connected".into()
+        } else {
+            "Offline".into()
+        },
+    };
+    let initial_bar = shell.render_bar();
+
+    let res = run_layered_overlay(initial_bar, initial_clock_delay, move |ev| {
+        shell.handle_event(ev)
     });
 
-    // Clean shutdown always restores recovery flags & native taskbars.
     if !safe_mode {
         let _ = restore_native_taskbars();
     }

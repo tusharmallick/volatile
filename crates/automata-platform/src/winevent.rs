@@ -1,0 +1,94 @@
+//! Out-of-context `SetWinEventHook` listener for event-driven taskbar window
+//! tracking (foreground changes, window create/destroy, minimize/restore, title
+//! changes).
+//!
+//! Safety note: strictly uses `WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`
+//! — zero DLL or code injection into any foreign process. Events are delivered
+//! through this thread's own message pump and cleaned up via `UnhookWinEvent`.
+
+use std::cell::RefCell;
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS,
+};
+
+thread_local! {
+    static WIN_EVENT_CALLBACK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// RAII handle holding active out-of-context WinEvent hooks on the UI thread.
+#[derive(Debug)]
+pub struct WinEventWatcher {
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+impl WinEventWatcher {
+    /// Registers event-driven hooks invoking `on_change` whenever a relevant
+    /// top-level window event fires on the desktop.
+    pub fn start(on_change: impl Fn() + 'static) -> Self {
+        WIN_EVENT_CALLBACK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(on_change));
+        });
+
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+        ];
+        let mut hooks = Vec::with_capacity(ranges.len());
+        for (min_ev, max_ev) in ranges {
+            let h =
+                unsafe { SetWinEventHook(min_ev, max_ev, None, Some(winevent_proc), 0, 0, flags) };
+            if !h.is_invalid() {
+                hooks.push(h);
+            }
+        }
+        Self { hooks }
+    }
+}
+
+impl Drop for WinEventWatcher {
+    fn drop(&mut self) {
+        for h in self.hooks.drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+        WIN_EVENT_CALLBACK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+unsafe extern "system" fn winevent_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    // Filter object events down to top-level windows only (avoids text/caret floods).
+    if matches!(
+        event,
+        EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY | EVENT_OBJECT_NAMECHANGE
+    ) && (id_object != OBJID_WINDOW.0 || id_child != 0)
+    {
+        return;
+    }
+    WIN_EVENT_CALLBACK.with(|slot| {
+        if let Some(cb) = slot.borrow().as_ref() {
+            cb();
+        }
+    });
+}

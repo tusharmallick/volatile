@@ -1,6 +1,9 @@
-//! Safe Win32 per-pixel-alpha layered overlay window host using
-//! `UpdateLayeredWindow`. Keeps all Win32 message-loop `unsafe` code inside
-//! `automata-platform` so `automata-shell` stays `#![forbid(unsafe_code)]`.
+//! Safe Win32 dual-window per-pixel-alpha layered overlay host using
+//! `UpdateLayeredWindow`, minute-aligned clock timer, coalesced WinEvent hook
+//! notifications, and on-demand animation frame timer (stopped when idle!).
+//!
+//! Keeps all Win32 message-loop `unsafe` code inside `automata-platform` so
+//! `automata-shell` remains `#![forbid(unsafe_code)]`.
 
 use std::cell::RefCell;
 
@@ -14,33 +17,61 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
-    ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetMessageW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
-/// Events delivered from the Win32 layered overlay window to `automata-shell`.
+use crate::winevent::WinEventWatcher;
+
+const TIMER_CLOCK: usize = 1;
+const TIMER_ANIM: usize = 2;
+const TIMER_WINEVENT_DEBOUNCE: usize = 3;
+
+/// Events delivered from the Win32 layered overlay windows to `automata-shell`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayEvent {
     MouseMove { x: i32, y: i32 },
     LeftClick { x: i32, y: i32 },
     RightClick { x: i32, y: i32 },
     Wheel { delta: i32 },
+    PopupMouseMove { x: i32, y: i32 },
+    PopupLeftClick { x: i32, y: i32 },
+    PopupRightClick { x: i32, y: i32 },
+    PopupWheel { delta: i32 },
     KeyDown { vk: u32 },
+    CharInput { ch: char },
+    ClockTick,
+    AnimationTick,
+    WindowsChanged,
     DisplayChanged,
     ExplorerRestarted,
     CloseRequested,
 }
 
-/// Action returned by the event callback after processing an [`OverlayEvent`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverlayCommand {
-    Continue,
-    Redraw,
-    Quit,
+/// Update instruction for the secondary interactive popup overlay window.
+#[derive(Debug, Clone)]
+pub enum PopupUpdate {
+    Keep,
+    Hide,
+    Show { frame: OverlayFrame, focus: bool },
+}
+
+/// Declarative frame/timer update returned by the event callback.
+#[derive(Debug, Clone, Default)]
+pub struct OverlayOutput {
+    pub bar: Option<OverlayFrame>,
+    pub popup: Option<PopupUpdate>,
+    /// When `true`, keeps the 16ms animation timer running; when `false`,
+    /// kills it immediately for zero idle CPU.
+    pub want_animation_timer: bool,
+    /// When `Some(ms)`, arms the single-shot minute-aligned clock timer.
+    pub next_clock_tick_ms: Option<u32>,
+    pub quit: bool,
 }
 
 /// Framebuffer in straight RGBA8 passed to `UpdateLayeredWindow`.
@@ -53,7 +84,7 @@ pub struct OverlayFrame {
     pub rgba: Vec<u8>,
 }
 
-type EventHandler = Box<dyn FnMut(OverlayEvent, &mut OverlayFrame) -> OverlayCommand>;
+type EventHandler = Box<dyn FnMut(OverlayEvent) -> OverlayOutput>;
 
 thread_local! {
     static ACTIVE_STATE: RefCell<Option<ActiveOverlay>> = const { RefCell::new(None) };
@@ -61,16 +92,20 @@ thread_local! {
 }
 
 struct ActiveOverlay {
-    hwnd: HWND,
-    frame: OverlayFrame,
+    bar_hwnd: HWND,
+    popup_hwnd: HWND,
+    anim_timer_on: bool,
+    popup_visible: bool,
     handler: EventHandler,
 }
 
-/// Runs a live per-pixel-alpha floating overlay window until `OverlayCommand::Quit`
-/// or `WM_CLOSE`.
+/// Runs a live dual-window per-pixel-alpha overlay (dock bar + on-demand
+/// interactive popup) driven by WinEvent hooks, a minute-aligned clock timer,
+/// and an idle-off animation timer.
 pub fn run_layered_overlay(
-    initial: OverlayFrame,
-    handler: impl FnMut(OverlayEvent, &mut OverlayFrame) -> OverlayCommand + 'static,
+    initial_bar: OverlayFrame,
+    initial_clock_delay_ms: u32,
+    handler: impl FnMut(OverlayEvent) -> OverlayOutput + 'static,
 ) -> Result<(), String> {
     let class_name = w!("VOLATILE_OVERLAY_WINDOW");
     unsafe {
@@ -90,40 +125,71 @@ pub fn run_layered_overlay(
         let tb_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED_MSG.with(|c| *c.borrow_mut() = tb_msg);
 
-        let hwnd = CreateWindowExW(
+        let bar_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class_name,
             w!("VOLATILE"),
             WS_POPUP,
-            initial.x,
-            initial.y,
-            initial.width as i32,
-            initial.height as i32,
+            initial_bar.x,
+            initial_bar.y,
+            initial_bar.width as i32,
+            initial_bar.height as i32,
             None,
             None,
             Some(hinst),
             None,
         )
-        .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+        .map_err(|e| format!("CreateWindowExW(bar) failed: {e}"))?;
 
-        present_rgba_frame(hwnd, &initial)?;
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let popup_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_name,
+            w!("VOLATILE Panel"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            Some(bar_hwnd),
+            None,
+            Some(hinst),
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW(popup) failed: {e}"))?;
+
+        present_rgba_frame(bar_hwnd, &initial_bar)?;
+        let _ = ShowWindow(bar_hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
-            hwnd,
+            bar_hwnd,
             Some(HWND_TOPMOST),
-            initial.x,
-            initial.y,
-            initial.width as i32,
-            initial.height as i32,
+            initial_bar.x,
+            initial_bar.y,
+            initial_bar.width as i32,
+            initial_bar.height as i32,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+
+        let _ = SetTimer(
+            Some(bar_hwnd),
+            TIMER_CLOCK,
+            initial_clock_delay_ms.max(250),
+            None,
         );
 
         ACTIVE_STATE.with(|slot| {
             *slot.borrow_mut() = Some(ActiveOverlay {
-                hwnd,
-                frame: initial,
+                bar_hwnd,
+                popup_hwnd,
+                anim_timer_on: false,
+                popup_visible: false,
                 handler: Box::new(handler),
             });
+        });
+
+        // Out-of-context WinEvent watcher coalesces bursts via 120ms debounce timer.
+        let watcher_hwnd = bar_hwnd;
+        let _watcher = WinEventWatcher::start(move || {
+            let _ = SetTimer(Some(watcher_hwnd), TIMER_WINEVENT_DEBOUNCE, 120, None);
         });
 
         let mut msg = MSG::default();
@@ -131,6 +197,10 @@ pub fn run_layered_overlay(
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        let _ = KillTimer(Some(bar_hwnd), TIMER_CLOCK);
+        let _ = KillTimer(Some(bar_hwnd), TIMER_ANIM);
+        let _ = KillTimer(Some(bar_hwnd), TIMER_WINEVENT_DEBOUNCE);
 
         ACTIVE_STATE.with(|slot| {
             *slot.borrow_mut() = None;
@@ -241,32 +311,69 @@ unsafe extern "system" fn overlay_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     let tb_msg = TASKBAR_CREATED_MSG.with(|c| *c.borrow());
+    let is_popup =
+        ACTIVE_STATE.with(|slot| slot.borrow().as_ref().is_some_and(|a| a.popup_hwnd == hwnd));
+
     let event = if tb_msg != 0 && msg == tb_msg {
         Some(OverlayEvent::ExplorerRestarted)
     } else {
         match msg {
-            WM_MOUSEMOVE => Some(OverlayEvent::MouseMove {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            }),
-            WM_LBUTTONDOWN => Some(OverlayEvent::LeftClick {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            }),
-            WM_RBUTTONDOWN => Some(OverlayEvent::RightClick {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            }),
-            WM_MOUSEWHEEL => Some(OverlayEvent::Wheel {
-                delta: ((wparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            }),
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                Some(if is_popup {
+                    OverlayEvent::PopupMouseMove { x, y }
+                } else {
+                    OverlayEvent::MouseMove { x, y }
+                })
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                Some(if is_popup {
+                    OverlayEvent::PopupLeftClick { x, y }
+                } else {
+                    OverlayEvent::LeftClick { x, y }
+                })
+            }
+            WM_RBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                Some(if is_popup {
+                    OverlayEvent::PopupRightClick { x, y }
+                } else {
+                    OverlayEvent::RightClick { x, y }
+                })
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                Some(if is_popup {
+                    OverlayEvent::PopupWheel { delta }
+                } else {
+                    OverlayEvent::Wheel { delta }
+                })
+            }
             WM_KEYDOWN => Some(OverlayEvent::KeyDown {
                 vk: wparam.0 as u32,
             }),
+            WM_CHAR => char::from_u32(wparam.0 as u32).map(|ch| OverlayEvent::CharInput { ch }),
+            WM_TIMER => match wparam.0 {
+                TIMER_CLOCK => Some(OverlayEvent::ClockTick),
+                TIMER_ANIM => Some(OverlayEvent::AnimationTick),
+                TIMER_WINEVENT_DEBOUNCE => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_WINEVENT_DEBOUNCE);
+                    }
+                    Some(OverlayEvent::WindowsChanged)
+                }
+                _ => None,
+            },
             WM_DISPLAYCHANGE => Some(OverlayEvent::DisplayChanged),
             WM_CLOSE => Some(OverlayEvent::CloseRequested),
             WM_DESTROY => {
-                unsafe { PostQuitMessage(0) };
+                if !is_popup {
+                    unsafe { PostQuitMessage(0) };
+                }
                 return LRESULT(0);
             }
             _ => None,
@@ -274,20 +381,78 @@ unsafe extern "system" fn overlay_wndproc(
     };
 
     if let Some(ev) = event {
-        let cmd = ACTIVE_STATE.with(|slot| {
+        let (bar_hwnd, quit) = ACTIVE_STATE.with(|slot| {
             let mut guard = slot.borrow_mut();
             let Some(active) = guard.as_mut() else {
-                return OverlayCommand::Continue;
+                return (hwnd, false);
             };
-            let cmd = (active.handler)(ev, &mut active.frame);
-            if cmd == OverlayCommand::Redraw {
-                let _ = present_rgba_frame(active.hwnd, &active.frame);
+            let out = (active.handler)(ev);
+
+            if let Some(bar_frame) = out.bar {
+                let _ = present_rgba_frame(active.bar_hwnd, &bar_frame);
             }
-            cmd
+            if let Some(pop_upd) = out.popup {
+                match pop_upd {
+                    PopupUpdate::Keep => {}
+                    PopupUpdate::Hide => {
+                        if active.popup_visible {
+                            unsafe {
+                                let _ = ShowWindow(active.popup_hwnd, SW_HIDE);
+                            }
+                            active.popup_visible = false;
+                        }
+                    }
+                    PopupUpdate::Show { frame, focus } => {
+                        let _ = present_rgba_frame(active.popup_hwnd, &frame);
+                        unsafe {
+                            let _ = SetWindowPos(
+                                active.popup_hwnd,
+                                Some(HWND_TOPMOST),
+                                frame.x,
+                                frame.y,
+                                frame.width as i32,
+                                frame.height as i32,
+                                if focus {
+                                    SWP_SHOWWINDOW
+                                } else {
+                                    SWP_NOACTIVATE | SWP_SHOWWINDOW
+                                },
+                            );
+                            if focus && !active.popup_visible {
+                                let _ = ShowWindow(active.popup_hwnd, SW_SHOW);
+                                let _ = SetForegroundWindow(active.popup_hwnd);
+                            } else if !active.popup_visible {
+                                let _ = ShowWindow(active.popup_hwnd, SW_SHOWNOACTIVATE);
+                            }
+                        }
+                        active.popup_visible = true;
+                    }
+                }
+            }
+
+            if out.want_animation_timer && !active.anim_timer_on {
+                unsafe {
+                    let _ = SetTimer(Some(active.bar_hwnd), TIMER_ANIM, 16, None);
+                }
+                active.anim_timer_on = true;
+            } else if !out.want_animation_timer && active.anim_timer_on {
+                unsafe {
+                    let _ = KillTimer(Some(active.bar_hwnd), TIMER_ANIM);
+                }
+                active.anim_timer_on = false;
+            }
+
+            if let Some(ms) = out.next_clock_tick_ms {
+                unsafe {
+                    let _ = SetTimer(Some(active.bar_hwnd), TIMER_CLOCK, ms.max(250), None);
+                }
+            }
+
+            (active.bar_hwnd, out.quit)
         });
-        if cmd == OverlayCommand::Quit || matches!(ev, OverlayEvent::CloseRequested) {
+        if quit || (matches!(ev, OverlayEvent::CloseRequested) && !is_popup) {
             unsafe {
-                let _ = DestroyWindow(hwnd);
+                let _ = DestroyWindow(bar_hwnd);
             }
             return LRESULT(0);
         }
@@ -297,7 +462,7 @@ unsafe extern "system" fn overlay_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Returns the HWND pointer value of the active overlay window, if running.
+/// Returns the HWND pointer value of the active bar overlay window, if running.
 pub fn active_overlay_hwnd() -> Option<u64> {
-    ACTIVE_STATE.with(|slot| slot.borrow().as_ref().map(|a| a.hwnd.0 as u64))
+    ACTIVE_STATE.with(|slot| slot.borrow().as_ref().map(|a| a.bar_hwnd.0 as u64))
 }
