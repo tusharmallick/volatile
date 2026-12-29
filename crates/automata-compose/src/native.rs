@@ -109,16 +109,54 @@ impl GraphicsDevice {
 
 /// Rasterizes UTF-8 text (including Arabic/Persian/Hebrew/Urdu RTL shaping,
 /// Devanagari, CJK, and Segoe UI Latin) into an 8-bit alpha coverage mask
-/// using Windows GDI (`DrawTextW` + Uniscribe fallback). Returns `None` if
-/// GDI cannot allocate a compatible bitmap.
+/// using Windows GDI (`DrawTextW` + Uniscribe fallback), cached in a bounded
+/// thread-local map so repeated frames avoid GDI allocations.
 pub fn rasterize_text_alpha_mask(
     text: &str,
     px_height: i32,
     bold: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
     if text.is_empty() {
         return None;
     }
+
+    type MaskEntry = (u32, u32, Vec<u8>);
+    type MaskCache = HashMap<(String, i32, bool), MaskEntry>;
+    thread_local! {
+        static CACHE: RefCell<MaskCache> = RefCell::new(HashMap::new());
+    }
+
+    let key = (text.to_string(), px_height.max(10), bold);
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(hit);
+    }
+
+    let rendered = rasterize_text_alpha_mask_uncached(text, px_height, bold)?;
+    CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(key, rendered.clone());
+    });
+    Some(rendered)
+}
+
+/// Returns `(width_px, height_px)` for cached Segoe UI / Uniscribe text.
+pub fn measure_text_cached(text: &str, px_height: i32, bold: bool) -> (u32, u32) {
+    rasterize_text_alpha_mask(text, px_height, bold)
+        .map(|(w, h, _)| (w, h))
+        .unwrap_or((text.chars().count() as u32 * 6, px_height.max(10) as u32))
+}
+
+fn rasterize_text_alpha_mask_uncached(
+    text: &str,
+    px_height: i32,
+    bold: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC,

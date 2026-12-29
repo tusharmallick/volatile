@@ -14,7 +14,8 @@ pub use glass::{
     resolve_backdrop_mode,
 };
 pub use native::{
-    GraphicsDevice, apply_dwm_window_style, is_dwm_composition_enabled, rasterize_text_alpha_mask,
+    GraphicsDevice, apply_dwm_window_style, is_dwm_composition_enabled, measure_text_cached,
+    rasterize_text_alpha_mask,
 };
 pub use thumbnails::{
     D2DERR_RECREATE_TARGET, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DwmThumbnail,

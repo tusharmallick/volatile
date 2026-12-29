@@ -314,6 +314,41 @@ impl Canvas {
         }
     }
 
+    pub(crate) fn draw_line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: Color,
+    ) {
+        let steps = ((x1 - x0).hypot(y1 - y0) * 2.0).ceil().max(1.0) as i32;
+        let rad = (thickness * 0.5).max(0.55);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            self.draw_circle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, rad, color);
+        }
+    }
+
+    pub(crate) fn draw_text_centered(
+        &mut self,
+        text: &str,
+        rect: Rect,
+        scale: usize,
+        color: Color,
+    ) {
+        let pt_px = match scale {
+            0 | 1 => 12i32,
+            2 => 21i32,
+            _ => (scale as i32) * 10,
+        };
+        let (tw, th) = automata_compose::measure_text_cached(text, pt_px, scale >= 2);
+        let tx = (rect.x + (rect.width - tw as f32) * 0.5).round() as i32;
+        let ty = (rect.y + (rect.height - th as f32) * 0.5 + 3.0).round() as i32;
+        self.draw_text(text, tx, ty, scale, color);
+    }
+
     pub(crate) fn scale_all_alpha(&mut self, alpha: f32) {
         let a = alpha.clamp(0.0, 1.0);
         if a >= 0.999 {
@@ -369,7 +404,7 @@ pub(crate) fn render_scene_fx(
     }
 
     let shadow_bmp =
-        build_shadow_nine_grid_bgra(shadow_spec, surf_rect, glass.radii, edge, palette.accent);
+        cached_shadow_nine_grid(shadow_spec, surf_rect, glass.radii, edge, palette.accent);
     let bounds = shadow_spec.bounds_for(surf_rect, edge);
     canvas.draw_shadow_nine_grid(
         &shadow_bmp,
@@ -559,7 +594,7 @@ pub(crate) fn render_scene_fx(
                 if node.active {
                     canvas.fill_rounded_rect(r, CornerRadii::uniform(8.0), palette.surface_hover);
                 }
-                let icon_sz = (r.height * 0.58).clamp(14.0, 26.0);
+                let icon_sz = (r.height.min(r.width) * 0.62).clamp(18.0, 28.0);
                 let ix = if cfg.layout.show_app_labels && r.width > icon_sz + 24.0 {
                     if scene.is_rtl {
                         r.right() - icon_sz - 6.0
@@ -571,16 +606,8 @@ pub(crate) fn render_scene_fx(
                 };
                 let iy =
                     center.y - icon_sz * 0.5 - if node.indicator_count > 0 { 1.5 } else { 0.0 };
-                canvas.fill_rounded_rect(
-                    Rect::new(ix, iy, icon_sz, icon_sz),
-                    CornerRadii::uniform(5.0),
-                    ic_col,
-                );
-                canvas.fill_rounded_rect(
-                    Rect::new(ix + 2.0, iy + 2.0, icon_sz - 4.0, icon_sz * 0.36),
-                    CornerRadii::uniform(3.0),
-                    Color::rgba(255, 255, 255, 64),
-                );
+                let icon_rect = Rect::new(ix, iy, icon_sz, icon_sz);
+                draw_app_icon(&mut canvas, &node.secondary, &node.label, icon_rect, ic_col);
                 if cfg.layout.show_app_labels && r.width > icon_sz + 24.0 {
                     let tx = if scene.is_rtl {
                         r.left() + 6.0
@@ -698,57 +725,185 @@ pub(crate) fn render_scene_fx(
                     palette.text_primary,
                 );
             }
-            NodeKind::WidgetsButton | NodeKind::ClipboardButton => {
+            NodeKind::WidgetsButton => {
+                // Asymmetric 2x2 dashboard widget glyph.
                 canvas.fill_rounded_rect(
-                    Rect::new(center.x - 7.0, center.y - 7.0, 6.0, 6.0),
+                    Rect::new(center.x - 7.5, center.y - 7.5, 6.5, 8.5),
+                    CornerRadii::uniform(1.8),
+                    palette.accent,
+                );
+                canvas.fill_rounded_rect(
+                    Rect::new(center.x + 1.0, center.y - 7.5, 6.5, 5.0),
                     CornerRadii::uniform(1.6),
                     palette.text_secondary,
                 );
                 canvas.fill_rounded_rect(
-                    Rect::new(center.x + 1.0, center.y - 7.0, 6.0, 6.0),
-                    CornerRadii::uniform(1.6),
-                    palette.accent,
-                );
-                canvas.fill_rounded_rect(
-                    Rect::new(center.x - 7.0, center.y + 1.0, 6.0, 6.0),
+                    Rect::new(center.x - 7.5, center.y + 2.5, 6.5, 5.0),
                     CornerRadii::uniform(1.6),
                     palette.text_muted,
                 );
                 canvas.fill_rounded_rect(
-                    Rect::new(center.x + 1.0, center.y + 1.0, 6.0, 6.0),
-                    CornerRadii::uniform(1.6),
+                    Rect::new(center.x + 1.0, center.y - 1.0, 6.5, 8.5),
+                    CornerRadii::uniform(1.8),
                     palette.text_secondary,
+                );
+            }
+            NodeKind::ClipboardButton => {
+                // Distinct clipboard icon (board + top clip + ruled lines).
+                let board = Rect::new(center.x - 6.0, center.y - 5.5, 12.0, 13.5);
+                canvas.stroke_rounded_rect(
+                    board,
+                    CornerRadii::uniform(2.0),
+                    1.3,
+                    palette.text_secondary,
+                );
+                canvas.fill_rounded_rect(
+                    Rect::new(center.x - 3.2, center.y - 7.8, 6.4, 3.6),
+                    CornerRadii::uniform(1.4),
+                    palette.accent,
+                );
+                canvas.draw_rect(
+                    Rect::new(center.x - 3.2, center.y - 1.0, 6.4, 1.4),
+                    palette.text_secondary,
+                );
+                canvas.draw_rect(
+                    Rect::new(center.x - 3.2, center.y + 2.2, 4.6, 1.4),
+                    palette.text_muted,
                 );
             }
             NodeKind::QuickSettingsButton => {
                 canvas.fill_rounded_rect(r, CornerRadii::uniform(8.0), palette.surface_hover);
-                canvas.draw_circle(center.x - 16.0, center.y, 3.0, palette.text_primary);
-                canvas.fill_rounded_rect(
-                    Rect::new(center.x - 4.0, center.y - 5.0, 3.0, 10.0),
-                    CornerRadii::uniform(1.0),
-                    palette.text_secondary,
-                );
-                canvas.fill_rounded_rect(
-                    Rect::new(center.x + 6.0, center.y - 4.0, 14.0, 8.0),
-                    CornerRadii::uniform(2.0),
-                    palette.success,
-                );
+                let compact = r.width < 58.0;
+                if compact {
+                    // Compact stacked signal + battery for narrow vertical bars.
+                    canvas.draw_circle(center.x - 8.0, center.y - 1.0, 2.0, palette.text_primary);
+                    canvas.stroke_rounded_rect(
+                        Rect::new(center.x - 1.0, center.y - 4.0, 12.0, 8.0),
+                        CornerRadii::uniform(2.0),
+                        1.1,
+                        palette.text_secondary,
+                    );
+                    canvas.fill_rounded_rect(
+                        Rect::new(center.x + 1.0, center.y - 2.2, 7.0, 4.4),
+                        CornerRadii::uniform(1.0),
+                        palette.success,
+                    );
+                } else {
+                    // Wi-Fi arcs
+                    let wx = center.x - 18.0;
+                    canvas.draw_circle(wx, center.y + 3.5, 1.6, palette.text_primary);
+                    canvas.draw_line(
+                        wx - 3.0,
+                        center.y + 1.0,
+                        wx,
+                        center.y - 1.0,
+                        1.3,
+                        palette.text_primary,
+                    );
+                    canvas.draw_line(
+                        wx,
+                        center.y - 1.0,
+                        wx + 3.0,
+                        center.y + 1.0,
+                        1.3,
+                        palette.text_primary,
+                    );
+                    canvas.draw_line(
+                        wx - 5.2,
+                        center.y - 2.0,
+                        wx,
+                        center.y - 4.6,
+                        1.2,
+                        palette.text_secondary,
+                    );
+                    canvas.draw_line(
+                        wx,
+                        center.y - 4.6,
+                        wx + 5.2,
+                        center.y - 2.0,
+                        1.2,
+                        palette.text_secondary,
+                    );
+                    // Speaker cone + wave
+                    let sx = center.x - 3.0;
+                    canvas.fill_rounded_rect(
+                        Rect::new(sx - 2.5, center.y - 2.5, 3.0, 5.0),
+                        CornerRadii::uniform(0.8),
+                        palette.text_secondary,
+                    );
+                    canvas.draw_line(
+                        sx + 0.5,
+                        center.y - 2.5,
+                        sx + 3.0,
+                        center.y - 4.8,
+                        1.3,
+                        palette.text_secondary,
+                    );
+                    canvas.draw_line(
+                        sx + 0.5,
+                        center.y + 2.5,
+                        sx + 3.0,
+                        center.y + 4.8,
+                        1.3,
+                        palette.text_secondary,
+                    );
+                    canvas.draw_line(
+                        sx + 3.0,
+                        center.y - 4.8,
+                        sx + 3.0,
+                        center.y + 4.8,
+                        1.2,
+                        palette.text_secondary,
+                    );
+                    // Battery outline + charge fill + positive nub
+                    let batt = Rect::new(center.x + 8.0, center.y - 4.5, 15.0, 9.0);
+                    canvas.stroke_rounded_rect(
+                        batt,
+                        CornerRadii::uniform(2.0),
+                        1.1,
+                        palette.text_secondary,
+                    );
+                    canvas.fill_rounded_rect(
+                        Rect::new(batt.x + 2.0, batt.y + 2.0, 9.5, 5.0),
+                        CornerRadii::uniform(1.0),
+                        palette.success,
+                    );
+                    canvas.draw_rect(
+                        Rect::new(batt.right() + 0.5, center.y - 2.0, 1.8, 4.0),
+                        palette.text_secondary,
+                    );
+                }
             }
             NodeKind::Clock => {
-                canvas.draw_text(
-                    &node.label,
-                    (center.x - 16.0) as i32,
-                    (r.top() + 6.0) as i32,
-                    1,
-                    palette.text_primary,
-                );
-                canvas.draw_text(
-                    &node.secondary,
-                    (center.x - 19.0) as i32,
-                    (r.top() + 19.0) as i32,
-                    1,
-                    palette.text_muted,
-                );
+                if r.width < 58.0 && node.label.contains(':') {
+                    // Compact stacked HH / MM for vertical Left/Right taskbar edges.
+                    let (hh, mm) = node.label.split_once(':').unwrap_or((&node.label, ""));
+                    canvas.draw_text_centered(
+                        hh,
+                        Rect::new(r.x, r.y + 1.0, r.width, r.height * 0.5),
+                        1,
+                        palette.text_primary,
+                    );
+                    canvas.draw_text_centered(
+                        mm,
+                        Rect::new(r.x, r.y + r.height * 0.45, r.width, r.height * 0.5),
+                        1,
+                        palette.text_secondary,
+                    );
+                } else {
+                    canvas.draw_text_centered(
+                        &node.label,
+                        Rect::new(r.x, r.y + 1.0, r.width, r.height * 0.54),
+                        1,
+                        palette.text_primary,
+                    );
+                    canvas.draw_text_centered(
+                        &node.secondary,
+                        Rect::new(r.x, r.y + r.height * 0.44, r.width, r.height * 0.52),
+                        1,
+                        palette.text_muted,
+                    );
+                }
             }
             NodeKind::ShowDesktop => {
                 canvas.draw_rect(
@@ -844,13 +999,7 @@ pub(crate) fn render_scene_fx(
                 };
                 canvas.fill_rounded_rect(r, CornerRadii::uniform(7.0), bg);
                 canvas.stroke_rounded_rect(r, CornerRadii::uniform(7.0), 1.0, palette.divider);
-                canvas.draw_text(
-                    &node.label,
-                    (r.left() + 10.0) as i32,
-                    (center.y - 3.5) as i32,
-                    1,
-                    tc,
-                );
+                canvas.draw_text_centered(&node.label, r, 1, tc);
             }
             NodeKind::Toggle => {
                 let bg = if node.active {
@@ -909,6 +1058,24 @@ pub(crate) fn render_scene_fx(
                 canvas.fill_rounded_rect(fill, CornerRadii::uniform(2.0), palette.accent);
                 canvas.draw_circle(fill.right(), track.center().y, 5.5, palette.accent);
             }
+            NodeKind::WeekdayHeader => {
+                let col = if node.active {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                };
+                if node.secondary == "left" {
+                    canvas.draw_text(
+                        &node.label,
+                        r.left() as i32,
+                        (center.y - 3.5) as i32,
+                        1,
+                        col,
+                    );
+                } else {
+                    canvas.draw_text_centered(&node.label, r, 1, col);
+                }
+            }
             NodeKind::CalendarCell => {
                 let bg = if node.active {
                     palette.accent
@@ -925,13 +1092,7 @@ pub(crate) fn render_scene_fx(
                 } else {
                     palette.text_primary
                 };
-                canvas.draw_text(
-                    &node.label,
-                    (center.x - 6.0) as i32,
-                    (center.y - 3.5) as i32,
-                    1,
-                    tc,
-                );
+                canvas.draw_text_centered(&node.label, r, 1, tc);
             }
             NodeKind::QrMatrix => {
                 canvas.fill_rounded_rect(r, CornerRadii::uniform(12.0), Color::WHITE);
@@ -987,9 +1148,190 @@ fn map_9grid(coord: f32, total_dst: f32, start_slice: f32, end_slice: f32, total
 fn app_tile_color(id: &str, fallback: Color) -> Color {
     match id {
         "explorer" => Color::rgb(242, 184, 62),
-        "terminal" => Color::rgb(68, 82, 108),
-        "browser" => Color::rgb(46, 174, 214),
-        "settings" => Color::rgb(122, 134, 158),
+        "terminal" => Color::rgb(42, 48, 60),
+        "browser" => Color::rgb(28, 134, 214),
+        "settings" => Color::rgb(96, 108, 128),
         _ => fallback,
     }
+}
+
+fn draw_app_icon(canvas: &mut Canvas, id: &str, label: &str, rect: Rect, tile_color: Color) {
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    let s = rect.width;
+
+    match id {
+        "explorer" => {
+            // Windows folder icon: dark gold back tab + warm bright front flap.
+            canvas.fill_rounded_rect(
+                Rect::new(rect.x + 1.0, rect.y + s * 0.14, s * 0.44, s * 0.24),
+                CornerRadii::uniform(2.5),
+                Color::rgb(212, 146, 22),
+            );
+            canvas.fill_rounded_rect(
+                Rect::new(rect.x + 1.0, rect.y + s * 0.24, s - 2.0, s * 0.64),
+                CornerRadii::uniform(3.5),
+                Color::rgb(252, 200, 74),
+            );
+            canvas.fill_rounded_rect(
+                Rect::new(rect.x + 2.0, rect.y + s * 0.34, s - 4.0, s * 0.20),
+                CornerRadii::uniform(2.0),
+                Color::rgba(255, 255, 255, 76),
+            );
+            canvas.draw_rect(
+                Rect::new(rect.x + 2.0, rect.y + s * 0.72, s - 4.0, 2.0),
+                Color::rgb(52, 142, 228),
+            );
+        }
+        "terminal" => {
+            canvas.fill_rounded_rect(rect, CornerRadii::uniform(5.0), tile_color);
+            canvas.stroke_rounded_rect(
+                rect,
+                CornerRadii::uniform(5.0),
+                1.0,
+                Color::rgba(255, 255, 255, 58),
+            );
+            // Crisp >_ prompt
+            canvas.draw_line(
+                rect.x + s * 0.24,
+                rect.y + s * 0.34,
+                rect.x + s * 0.44,
+                cy,
+                1.8,
+                Color::rgb(112, 222, 255),
+            );
+            canvas.draw_line(
+                rect.x + s * 0.44,
+                cy,
+                rect.x + s * 0.24,
+                rect.y + s * 0.66,
+                1.8,
+                Color::rgb(112, 222, 255),
+            );
+            canvas.draw_line(
+                rect.x + s * 0.50,
+                rect.y + s * 0.66,
+                rect.x + s * 0.76,
+                rect.y + s * 0.66,
+                1.8,
+                Color::WHITE,
+            );
+        }
+        "browser" => {
+            // Crisp globe/wave sphere emblem.
+            canvas.draw_circle(cx, cy, s * 0.46, Color::rgb(30, 118, 206));
+            canvas.draw_circle(
+                cx + s * 0.08,
+                cy - s * 0.08,
+                s * 0.34,
+                Color::rgb(56, 198, 226),
+            );
+            canvas.draw_circle(
+                cx + s * 0.08,
+                cy + s * 0.04,
+                s * 0.18,
+                Color::rgb(24, 96, 178),
+            );
+            canvas.draw_circle(
+                cx - s * 0.08,
+                cy - s * 0.14,
+                s * 0.16,
+                Color::rgba(148, 240, 212, 165),
+            );
+        }
+        "settings" => {
+            canvas.fill_rounded_rect(rect, CornerRadii::uniform(5.5), tile_color);
+            canvas.stroke_rounded_rect(
+                rect,
+                CornerRadii::uniform(5.5),
+                1.0,
+                Color::rgba(255, 255, 255, 48),
+            );
+            // 8-tooth gear glyph
+            let outer = s * 0.31;
+            for i in 0..8 {
+                let ang = (i as f32) * core::f32::consts::FRAC_PI_4;
+                canvas.draw_circle(
+                    cx + ang.cos() * outer,
+                    cy + ang.sin() * outer,
+                    2.0,
+                    Color::WHITE,
+                );
+            }
+            canvas.draw_circle(cx, cy, s * 0.25, Color::WHITE);
+            canvas.draw_circle(cx, cy, s * 0.12, tile_color);
+        }
+        _ => {
+            canvas.fill_rounded_rect(rect, CornerRadii::uniform(5.5), tile_color);
+            canvas.stroke_rounded_rect(
+                rect,
+                CornerRadii::uniform(5.5),
+                1.0,
+                Color::rgba(255, 255, 255, 52),
+            );
+            let ch = label
+                .chars()
+                .next()
+                .unwrap_or('A')
+                .to_ascii_uppercase()
+                .to_string();
+            canvas.draw_text_centered(&ch, rect, 1, Color::WHITE);
+        }
+    }
+}
+
+fn cached_shadow_nine_grid(
+    spec: ShadowSpec,
+    inner_rect: Rect,
+    radii: CornerRadii,
+    edge: Edge,
+    accent: Color,
+) -> ShadowNineGridBitmap {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    type Key = (u8, u8, u16, i16, bool, u8, u16, u8, u32);
+    thread_local! {
+        static CACHE: RefCell<HashMap<Key, ShadowNineGridBitmap>> = RefCell::new(HashMap::new());
+    }
+    let cm = match spec.color_mode {
+        automata_shapes::ShadowColorMode::Black => 0u8,
+        automata_shapes::ShadowColorMode::Accent => 1u8,
+        automata_shapes::ShadowColorMode::Custom => 2u8,
+    };
+    let ed = match edge {
+        Edge::Bottom => 0u8,
+        Edge::Top => 1u8,
+        Edge::Left => 2u8,
+        Edge::Right => 3u8,
+    };
+    let custom_bits = spec
+        .custom_hex
+        .unwrap_or(accent)
+        .to_premul_bgra()
+        .to_bytes();
+    let col_key = u32::from_le_bytes(custom_bits);
+    let key = (
+        spec.strength,
+        spec.roundness,
+        spec.spread_percent,
+        spec.offset_percent,
+        spec.glow,
+        cm,
+        (radii.max_radius() * 2.0).round() as u16,
+        ed,
+        col_key,
+    );
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let built = build_shadow_nine_grid_bgra(spec, inner_rect, radii, edge, accent);
+    CACHE.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() >= 16 {
+            m.clear();
+        }
+        m.insert(key, built.clone());
+    });
+    built
 }

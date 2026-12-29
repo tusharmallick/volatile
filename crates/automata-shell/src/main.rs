@@ -233,18 +233,68 @@ mod tests {
     #[test]
     fn animator_settles_and_respects_instant_mode() {
         let mut anim = animator::ShellAnimator::new(automata_motion::MotionPolicy::full());
-        anim.set_hover(Some("start".into()));
+        assert!(anim.set_hover(Some("start".into()), false));
+        assert!(!anim.set_hover(Some("start".into()), false));
         assert!(anim.is_animating());
         for _ in 0..180 {
-            anim.step(1.0 / 60.0);
+            anim.step(Some(1.0 / 60.0));
         }
         assert!(!anim.is_animating());
 
         let mut instant = animator::ShellAnimator::new(automata_motion::MotionPolicy::instant());
         instant.set_panel_open(true);
-        instant.step(0.016);
+        instant.step(Some(0.016));
         assert!(!instant.is_animating());
         assert!((instant.snapshot().panel_progress - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn vertical_and_top_edges_fit_full_edge_windows() {
+        let loc = state::load_localizer("en");
+        let mut cfg = Config::default();
+
+        cfg.layout.edge = DockEdge::Top;
+        let top = layout::compute_bar_scene(
+            "bar",
+            1280,
+            84,
+            &cfg,
+            &loc,
+            &[],
+            layout::BarDynamic {
+                active_desktop: 0,
+                is_rtl: false,
+                time_text: "20:40",
+                date_text: "29 Dec",
+                pill_override: None,
+                greeting_key: "pill.greeting.afternoon",
+                has_active_timer: false,
+            },
+        );
+        assert!(top.bar_rect.top() <= 24.0);
+
+        for edge in [DockEdge::Left, DockEdge::Right] {
+            cfg.layout.edge = edge;
+            let sc = layout::compute_bar_scene(
+                "bar",
+                104,
+                720,
+                &cfg,
+                &loc,
+                &[],
+                layout::BarDynamic {
+                    active_desktop: 0,
+                    is_rtl: false,
+                    time_text: "20:40",
+                    date_text: "29 Dec",
+                    pill_override: None,
+                    greeting_key: "pill.greeting.afternoon",
+                    has_active_timer: false,
+                },
+            );
+            assert!(sc.bar_rect.height > 200.0);
+            assert!(sc.bar_rect.width >= 58.0);
+        }
     }
 
     #[test]

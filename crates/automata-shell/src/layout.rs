@@ -41,6 +41,7 @@ pub(crate) enum NodeKind {
     Slider,
     Button,
     CalendarCell,
+    WeekdayHeader,
     QrMatrix,
 }
 
@@ -89,6 +90,7 @@ pub(crate) struct PanelContext<'a> {
     pub(crate) clipboard_qr_text: Option<&'a str>,
     pub(crate) active_timer: Option<&'a ActiveTimer>,
     pub(crate) status_note: &'a str,
+    pub(crate) time_text: &'a str,
 }
 
 impl Default for PanelContext<'static> {
@@ -111,6 +113,7 @@ impl Default for PanelContext<'static> {
             clipboard_qr_text: None,
             active_timer: None,
             status_note: "",
+            time_text: "20:40",
         }
     }
 }
@@ -650,7 +653,7 @@ pub(crate) fn compute_bar_scene(
     }
 
     // Vertical docked edge (Left / Right)
-    let bar_w = (thickness + 10.0).clamp(44.0, 84.0);
+    let bar_w = (thickness + 24.0).clamp(58.0, 90.0);
     let bar_x = if edge == DockEdge::Left {
         float_pad.min((screen.width - bar_w).max(0.0))
     } else {
@@ -658,9 +661,9 @@ pub(crate) fn compute_bar_scene(
     };
     let v_margin = if cfg.layout.floating_dock { 16.0 } else { 0.0 };
     let max_bar_h = (screen.height - v_margin * 2.0).max(200.0);
-    let slot_v = (slot * 0.92).round().max(30.0);
-    let count = 2 + cfg.pinned_apps.len() + 3;
-    let natural_h = count as f32 * (slot_v + 4.0) + 28.0;
+    let slot_v = (slot * 0.94).round().max(36.0);
+    let count = 2 + cfg.pinned_apps.len() + 4; // start, search, apps, widgets, qs, clipboard, clock
+    let natural_h = count as f32 * (slot_v + 6.0) + 28.0;
     let bar_h = natural_h.min(max_bar_h);
     let bar_y = ((screen.height - bar_h) * 0.5).max(v_margin);
     let bar_rect = Rect::new(bar_x, bar_y, bar_w, bar_h);
@@ -681,27 +684,28 @@ pub(crate) fn compute_bar_scene(
         value_0_100: None,
     });
 
-    let step = ((bar_h - 16.0) / count.max(1) as f32).max(22.0);
-    let item_h = (step - 4.0).max(18.0);
+    let step = ((bar_h - 16.0) / count.max(1) as f32).max(26.0);
+    let item_h = (step - 4.0).max(22.0);
     let mut cy = bar_y + 8.0;
-    let mut push_v = |kind: NodeKind, id: &str, label: &str, secondary: &str, active: bool| {
-        nodes.push(LayoutNode {
-            kind,
-            id: id.into(),
-            rect: Rect::new(bar_x + 5.0, cy, (bar_w - 10.0).max(20.0), item_h),
-            label: label.into(),
-            secondary: secondary.into(),
-            accessible_name: label.into(),
-            accessible_value: secondary.into(),
-            accent: None,
-            active,
-            badge_count: 0,
-            indicator_count: 0,
-            truncated: false,
-            value_0_100: None,
-        });
-        cy += step;
-    };
+    let mut push_v =
+        |kind: NodeKind, id: &str, label: &str, secondary: &str, active: bool, ind: u32| {
+            nodes.push(LayoutNode {
+                kind,
+                id: id.into(),
+                rect: Rect::new(bar_x + 5.0, cy, (bar_w - 10.0).max(24.0), item_h),
+                label: label.into(),
+                secondary: secondary.into(),
+                accessible_name: label.into(),
+                accessible_value: secondary.into(),
+                accent: None,
+                active,
+                badge_count: 0,
+                indicator_count: ind,
+                truncated: false,
+                value_0_100: None,
+            });
+            cy += step;
+        };
 
     push_v(
         NodeKind::StartButton,
@@ -709,6 +713,7 @@ pub(crate) fn compute_bar_scene(
         loc.t("nav.start"),
         "",
         false,
+        0,
     );
     push_v(
         NodeKind::SearchBox,
@@ -716,17 +721,29 @@ pub(crate) fn compute_bar_scene(
         loc.t("nav.search"),
         "",
         false,
+        0,
     );
     for pin in &cfg.pinned_apps {
-        let active = windows
+        let matching_wins = windows
             .iter()
-            .any(|w| w.active && w.exe_name.eq_ignore_ascii_case(&pin.executable));
+            .filter(|w| {
+                w.app_id.eq_ignore_ascii_case(&pin.executable)
+                    || w.exe_name.eq_ignore_ascii_case(&pin.executable)
+                    || w.app_id.eq_ignore_ascii_case(&pin.id)
+            })
+            .count() as u32;
+        let active = windows.iter().any(|w| {
+            w.active
+                && (w.exe_name.eq_ignore_ascii_case(&pin.executable)
+                    || w.app_id.eq_ignore_ascii_case(&pin.id))
+        });
         push_v(
             NodeKind::AppButton,
             &format!("app:{}", pin.id),
             &pin.display_name,
             &pin.id,
             active,
+            matching_wins,
         );
     }
     push_v(
@@ -735,6 +752,7 @@ pub(crate) fn compute_bar_scene(
         loc.t("nav.widgets"),
         "",
         false,
+        0,
     );
     push_v(
         NodeKind::QuickSettingsButton,
@@ -742,8 +760,17 @@ pub(crate) fn compute_bar_scene(
         loc.t("nav.quick_settings"),
         "",
         false,
+        0,
     );
-    push_v(NodeKind::Clock, "clock", time_text, date_text, false);
+    push_v(
+        NodeKind::ClipboardButton,
+        "clipboard",
+        loc.t("nav.clipboard"),
+        "",
+        false,
+        0,
+    );
+    push_v(NodeKind::Clock, "clock", time_text, date_text, false, 0);
 
     ViewScene {
         view_name: view_name.to_string(),
@@ -1278,7 +1305,7 @@ pub(crate) fn compute_panel_scene_with_ctx(
         nodes.push(LayoutNode {
             kind: NodeKind::Button,
             id: "cal:prev".into(),
-            rect: Rect::new(body.x, body.y, 44.0, 28.0),
+            rect: Rect::new(body.x, body.y, 40.0, 28.0),
             label: "<".into(),
             secondary: String::new(),
             accessible_name: "Previous month".into(),
@@ -1293,7 +1320,7 @@ pub(crate) fn compute_panel_scene_with_ctx(
         nodes.push(LayoutNode {
             kind: NodeKind::Button,
             id: "cal:next".into(),
-            rect: Rect::new(body.x + 54.0, body.y, 44.0, 28.0),
+            rect: Rect::new(body.x + 48.0, body.y, 40.0, 28.0),
             label: ">".into(),
             secondary: String::new(),
             accessible_name: "Next month".into(),
@@ -1305,12 +1332,45 @@ pub(crate) fn compute_panel_scene_with_ctx(
             truncated: false,
             value_0_100: None,
         });
+        let hijri = ctx.today.to_hijri();
+        let today_label = if cfg.widgets.lunar_calendar {
+            format!(
+                "{}  ·  {}  ({} {}, {} AH)",
+                ctx.time_text,
+                ctx.today.format_iso(),
+                hijri.day,
+                hijri.month_name(),
+                hijri.year
+            )
+        } else {
+            format!("{}  ·  {}", ctx.time_text, ctx.today.format_iso())
+        };
+        nodes.push(LayoutNode {
+            kind: NodeKind::WeekdayHeader,
+            id: "cal:now".into(),
+            rect: Rect::new(
+                body.x + 100.0,
+                body.y,
+                (body.width - 310.0).max(160.0),
+                28.0,
+            ),
+            label: today_label,
+            secondary: "left".into(),
+            accessible_name: ctx.time_text.into(),
+            accessible_value: ctx.today.format_iso(),
+            accent: None,
+            active: true,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
         if let Some(timer) = ctx.active_timer {
             nodes.push(LayoutNode {
                 kind: NodeKind::Button,
                 id: "cal:clear-timer".into(),
                 rect: Rect::new(body.right() - 210.0, body.y, 210.0, 28.0),
-                label: format!("Timer: {} (click to clear)", timer.format_pill()),
+                label: format!("Timer: {} (clear)", timer.format_pill()),
                 secondary: String::new(),
                 accessible_name: "Clear active timer".into(),
                 accessible_value: timer.format_pill(),
@@ -1322,14 +1382,39 @@ pub(crate) fn compute_panel_scene_with_ctx(
                 value_0_100: None,
             });
         }
-        let grid = SimpleDate::month_grid(ctx.cal_year, ctx.cal_month);
+        let weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
         let cell_w = body.width / 7.0;
-        let cell_h = (body.height - 46.0) / 6.0;
+        for (c, wd) in weekdays.iter().enumerate() {
+            let raw = Rect::new(
+                body.x + c as f32 * cell_w + 2.0,
+                body.y + 34.0,
+                cell_w - 4.0,
+                20.0,
+            );
+            let rect = if is_rtl { raw.mirror_x(body) } else { raw };
+            nodes.push(LayoutNode {
+                kind: NodeKind::WeekdayHeader,
+                id: format!("cal:wd-{c}"),
+                rect,
+                label: (*wd).into(),
+                secondary: String::new(),
+                accessible_name: (*wd).into(),
+                accessible_value: String::new(),
+                accent: None,
+                active: false,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: false,
+                value_0_100: None,
+            });
+        }
+        let grid = SimpleDate::month_grid(ctx.cal_year, ctx.cal_month);
+        let cell_h = (body.height - 62.0) / 6.0;
         for (r, row) in grid.iter().enumerate() {
             for (c, date) in row.iter().enumerate() {
                 let raw = Rect::new(
                     body.x + c as f32 * cell_w + 2.0,
-                    body.y + 38.0 + r as f32 * cell_h + 2.0,
+                    body.y + 56.0 + r as f32 * cell_h + 2.0,
                     cell_w - 4.0,
                     cell_h - 4.0,
                 );

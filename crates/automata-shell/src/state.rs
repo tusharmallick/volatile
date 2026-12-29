@@ -206,8 +206,23 @@ impl LiveShell {
         self.animator.set_policy(policy);
     }
 
-    fn bar_y(&self) -> i32 {
-        (self.screen_h as i32) - (self.bar_h as i32) - 4
+    /// Computes the exact Win32 overlay `(x, y, width, height)` for the active
+    /// screen edge so Top goes flush to `y = 0` and Left/Right get the full
+    /// vertical height of the display without ever clipping!
+    fn bar_window_rect(&self) -> (i32, i32, u32, u32) {
+        let edge = self.cfg.layout.edge;
+        let thick = self.bar_h.clamp(72, 96);
+        match edge {
+            automata_core::DockEdge::Bottom => (
+                0,
+                (self.screen_h as i32) - (thick as i32),
+                self.screen_w,
+                thick,
+            ),
+            automata_core::DockEdge::Top => (0, 0, self.screen_w, thick),
+            automata_core::DockEdge::Left => (0, 0, 104, self.screen_h),
+            automata_core::DockEdge::Right => ((self.screen_w as i32) - 104, 0, 104, self.screen_h),
+        }
     }
 
     fn render_bar(&mut self) -> OverlayFrame {
@@ -222,10 +237,11 @@ impl LiveShell {
         if !has_timer {
             self.active_timer = None;
         }
+        let (wx, wy, ww, wh) = self.bar_window_rect();
         let scene = compute_bar_scene(
             "bar",
-            self.screen_w,
-            self.bar_h,
+            ww,
+            wh,
             &self.cfg,
             &self.loc,
             &self.windows,
@@ -243,10 +259,10 @@ impl LiveShell {
         let canvas = render_scene_fx(&scene, &self.cfg, &self.palette, false, Some(&fx), 1.0);
         self.bar_scene = scene;
         OverlayFrame {
-            x: 0,
-            y: self.bar_y(),
-            width: self.screen_w,
-            height: self.bar_h,
+            x: wx,
+            y: wy,
+            width: ww,
+            height: wh,
             rgba: canvas.rgba,
         }
     }
@@ -268,16 +284,43 @@ impl LiveShell {
             return PopupUpdate::Hide;
         };
         let fx = self.animator.snapshot();
-        let alpha = fx.panel_progress.clamp(0.05, 1.0);
-        let slide_px = ((1.0 - fx.panel_progress) * 18.0).round() as i32;
+        // Keep popup readable from the very first frame (no near-invisible ghost flash).
+        let alpha = fx.panel_progress.clamp(0.45, 1.0);
+        let slide_px = ((1.0 - fx.panel_progress) * 14.0).round() as i32;
 
-        let (pw, ph) = Self::popup_dimensions(panel);
-        let pw = pw.min(self.screen_w.saturating_sub(24)).max(320);
-        let ph = ph
-            .min(self.screen_h.saturating_sub(self.bar_h + 28))
-            .max(240);
-        let px = ((self.screen_w as i32 - pw as i32) / 2).max(8);
-        let py = (self.bar_y() - ph as i32 - 8 + slide_px).max(8);
+        let (bx, by, bw, bh) = self.bar_window_rect();
+        let (raw_pw, raw_ph) = Self::popup_dimensions(panel);
+        let edge = self.cfg.layout.edge;
+        let (pw, ph, px, py) = match edge {
+            automata_core::DockEdge::Bottom => {
+                let pw = raw_pw.min(self.screen_w.saturating_sub(24)).max(320);
+                let ph = raw_ph.min(self.screen_h.saturating_sub(bh + 20)).max(240);
+                let px = ((self.screen_w as i32 - pw as i32) / 2).max(8);
+                let py = (by - ph as i32 + 4 + slide_px).max(8);
+                (pw, ph, px, py)
+            }
+            automata_core::DockEdge::Top => {
+                let pw = raw_pw.min(self.screen_w.saturating_sub(24)).max(320);
+                let ph = raw_ph.min(self.screen_h.saturating_sub(bh + 20)).max(240);
+                let px = ((self.screen_w as i32 - pw as i32) / 2).max(8);
+                let py = (by + bh as i32 - 4 - slide_px).max(8);
+                (pw, ph, px, py)
+            }
+            automata_core::DockEdge::Left => {
+                let pw = raw_pw.min(self.screen_w.saturating_sub(bw + 24)).max(320);
+                let ph = raw_ph.min(self.screen_h.saturating_sub(24)).max(240);
+                let px = (bx + bw as i32 - 4 - slide_px).max(8);
+                let py = ((self.screen_h as i32 - ph as i32) / 2).max(8);
+                (pw, ph, px, py)
+            }
+            automata_core::DockEdge::Right => {
+                let pw = raw_pw.min(self.screen_w.saturating_sub(bw + 24)).max(320);
+                let ph = raw_ph.min(self.screen_h.saturating_sub(24)).max(240);
+                let px = (bx - pw as i32 + 4 + slide_px).max(8);
+                let py = ((self.screen_h as i32 - ph as i32) / 2).max(8);
+                (pw, ph, px, py)
+            }
+        };
 
         let clip_items: Vec<(u64, String, bool)> = self
             .clip
@@ -289,6 +332,7 @@ impl LiveShell {
                 (e.id, preview, e.pinned)
             })
             .collect();
+        let time_now = self.clock.time_hh_mm();
         let ctx = PanelContext {
             today: self.clock.date(),
             cal_year: self.cal_year,
@@ -303,6 +347,7 @@ impl LiveShell {
             clipboard_qr_text: self.clip_qr_text.as_deref(),
             active_timer: self.active_timer.as_ref(),
             status_note: &self.status_note,
+            time_text: &time_now,
         };
         let scene = compute_panel_scene_with_ctx(
             &panel.view_slug(),
@@ -390,14 +435,16 @@ impl LiveShell {
                     .bar_scene
                     .hit_test(x as f32, y as f32)
                     .map(|n| n.id.clone());
-                self.animator.set_hover(next);
-                dirty_bar = true;
+                if self.animator.set_hover(next, false) {
+                    dirty_bar = true;
+                }
             }
             OverlayEvent::PopupMouseMove { x, y } => {
                 if let Some(ref sc) = self.popup_scene {
                     let next = sc.hit_test(x as f32, y as f32).map(|n| n.id.clone());
-                    self.animator.set_hover(next);
-                    dirty_popup = true;
+                    if self.animator.set_hover(next, true) {
+                        dirty_popup = true;
+                    }
                 }
             }
             OverlayEvent::LeftClick { x, y } => {
@@ -406,7 +453,7 @@ impl LiveShell {
                     .hit_test(x as f32, y as f32)
                     .map(|n| n.id.clone());
                 if let Some(id) = hit_id {
-                    self.animator.trigger_press(id.clone());
+                    self.animator.trigger_press(id.clone(), false);
                     dirty_bar = true;
                     match id.as_str() {
                         "start" | "search" => {
@@ -469,7 +516,7 @@ impl LiveShell {
                     .as_ref()
                     .and_then(|sc| sc.hit_test(x as f32, y as f32).cloned());
                 if let Some(node) = hit {
-                    self.animator.trigger_press(node.id.clone());
+                    self.animator.trigger_press(node.id.clone(), true);
                     let ratio = if node.rect.width > 1.0 {
                         ((x as f32 - (node.rect.x + 14.0)) / (node.rect.width - 28.0).max(1.0))
                             .clamp(0.0, 1.0)
@@ -720,11 +767,12 @@ impl LiveShell {
                 }
             }
             OverlayEvent::AnimationTick => {
-                if self.animator.step(1.0 / 60.0) {
+                let changed = self.animator.step(None);
+                if changed.bar {
                     dirty_bar = true;
-                    if self.active_panel.is_some() {
-                        dirty_popup = true;
-                    }
+                }
+                if changed.popup && self.active_panel.is_some() {
+                    dirty_popup = true;
                 }
             }
             OverlayEvent::WindowsChanged => {
