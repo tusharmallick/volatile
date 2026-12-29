@@ -99,6 +99,7 @@ mod tests {
                         active_desktop: 0,
                         is_rtl: false,
                         dpi_scale: 1.0,
+                        window_order: None,
                         time_text: "20:40",
                         date_text: "29 Dec",
                         pill_override: None,
@@ -153,6 +154,7 @@ mod tests {
                 active_desktop: 0,
                 is_rtl: false,
                 dpi_scale: 1.0,
+                window_order: None,
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -171,6 +173,7 @@ mod tests {
                 active_desktop: 0,
                 is_rtl: true,
                 dpi_scale: 1.0,
+                window_order: None,
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -268,6 +271,7 @@ mod tests {
                 active_desktop: 0,
                 is_rtl: false,
                 dpi_scale: 1.0,
+                window_order: None,
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -290,6 +294,7 @@ mod tests {
                     active_desktop: 0,
                     is_rtl: false,
                     dpi_scale: 1.0,
+                    window_order: None,
                     time_text: "20:40",
                     date_text: "29 Dec",
                     pill_override: None,
@@ -357,6 +362,7 @@ mod tests {
                 active_desktop: 0,
                 is_rtl: false,
                 dpi_scale: 1.0,
+                window_order: None,
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -376,5 +382,101 @@ mod tests {
                 .any(|n| n.label.contains("21°") || n.secondary.contains("21°")),
             "fake hardcoded weather text must not appear"
         );
+    }
+
+    #[test]
+    fn alt_tab_z_order_changes_never_swap_brave_edge_or_chrome() {
+        let cfg = Config::default();
+        let make_win = |hwnd, exe: &str, app_id: &str, active| automata_core::WindowInfo {
+            hwnd,
+            app_id: app_id.into(),
+            title: exe.into(),
+            exe_name: exe.into(),
+            monitor_id: "DISPLAY1".into(),
+            desktop_index: 0,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            active,
+            flashing: false,
+        };
+        let initial = [
+            make_win(100, "msedge.exe", "path:c:\\edge\\msedge.exe", false),
+            make_win(200, "brave.exe", "path:c:\\brave\\brave.exe", true),
+            make_win(300, "chrome.exe", "path:c:\\chrome\\chrome.exe", false),
+        ];
+        let mut order = automata_core::StableWindowOrder::new();
+        order.sync_with_creation_times(&initial, &[(100, 10), (200, 20), (300, 30)]);
+
+        // Simulate Alt-Tab reversing Z-order from EnumWindows.
+        let z_flipped = [
+            make_win(300, "chrome.exe", "path:c:\\chrome\\chrome.exe", true),
+            make_win(200, "brave.exe", "path:c:\\brave\\brave.exe", false),
+            make_win(100, "msedge.exe", "path:c:\\edge\\msedge.exe", false),
+        ];
+        order.sync(&z_flipped);
+
+        let before = automata_core::merged_taskbar_entries_ordered(
+            &cfg.pinned_apps,
+            &initial,
+            cfg.taskbar.combine_mode,
+            false,
+            Some(&order),
+        );
+        let after = automata_core::merged_taskbar_entries_ordered(
+            &cfg.pinned_apps,
+            &z_flipped,
+            cfg.taskbar.combine_mode,
+            false,
+            Some(&order),
+        );
+        let ids_before: Vec<_> = before.iter().map(|e| e.id.as_str()).collect();
+        let ids_after: Vec<_> = after.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids_before, ids_after);
+        // Active dot moves to Chrome while Brave/Edge/Chrome slots never swap.
+        assert!(
+            after
+                .iter()
+                .find(|e| e.executable == "chrome.exe")
+                .unwrap()
+                .active
+        );
+        assert!(
+            !after
+                .iter()
+                .find(|e| e.executable == "brave.exe")
+                .unwrap()
+                .active
+        );
+    }
+
+    #[test]
+    fn start_search_decouples_favorites_and_filters_junk_shortcuts() {
+        assert!(automata_core::is_junk_start_shortcut("Uninstall Brave"));
+        assert!(automata_core::is_junk_start_shortcut("Readme"));
+        assert!(automata_core::is_junk_start_shortcut("Project Website"));
+        assert!(!automata_core::is_junk_start_shortcut("Brave"));
+        assert!(!automata_core::is_junk_start_shortcut("Command Prompt"));
+
+        let installed = vec![
+            panels::StartAppItem {
+                name: "Brave".into(),
+                target: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Brave.lnk"
+                    .into(),
+                keywords: String::new(),
+            },
+            panels::StartAppItem {
+                name: "Spotify".into(),
+                target: "shell:AppsFolder\\SpotifyAB.SpotifyMusic".into(),
+                keywords: "App Store UWP".into(),
+            },
+        ];
+        let favs = panels::build_quick_launch_favorites(Some(("Brave", "brave.exe")), &installed);
+        assert!(favs.iter().any(|f| f.name == "Brave"));
+        assert!(!favs.iter().any(|f| f.name == "Edge"));
+
+        let today = automata_core::SimpleDate::new(2026, 12, 29).unwrap();
+        let res = panels::eval_start_search_all("spot", today, &favs, &installed);
+        assert_eq!(res.matched_apps[0].name, "Spotify");
     }
 }

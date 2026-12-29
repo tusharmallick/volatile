@@ -6,14 +6,14 @@
 
 use automata_core::{
     BarAlignment, CombineMode, Config, DockEdge, Localizer, PillRestingState, SearchMode,
-    SimpleDate, StartStyle, StickerAnchor, WindowInfo, desktop_tag_color, keys_of,
-    merged_taskbar_entries,
+    SimpleDate, StableWindowOrder, StartStyle, StickerAnchor, WindowInfo, desktop_tag_color,
+    keys_of, merged_taskbar_entries_ordered,
 };
 use automata_shapes::{Color, Insets, Rect};
 
 use crate::panels::{
-    ActiveTimer, START_APPS, TodoItem, display_setting_value, eval_start_search, page_from_slug,
-    setting_slider_value,
+    ActiveTimer, StartAppItem, TodoItem, display_setting_value, eval_start_search_all,
+    page_from_slug, setting_slider_value,
 };
 
 /// Semantic kind of a laid-out UI element.
@@ -82,6 +82,9 @@ pub(crate) struct PanelContext<'a> {
     pub(crate) cal_year: i32,
     pub(crate) cal_month: u8,
     pub(crate) start_query: &'a str,
+    pub(crate) start_favorites: &'a [StartAppItem],
+    pub(crate) installed_apps: &'a [StartAppItem],
+    pub(crate) start_scroll: usize,
     pub(crate) todos: &'a [TodoItem],
     pub(crate) volume_pct: u8,
     pub(crate) muted: bool,
@@ -105,6 +108,9 @@ impl Default for PanelContext<'static> {
             cal_year: 2026,
             cal_month: 12,
             start_query: "",
+            start_favorites: &[],
+            installed_apps: &[],
+            start_scroll: 0,
             todos: &[],
             volume_pct: 68,
             muted: false,
@@ -152,6 +158,7 @@ pub(crate) struct BarDynamic<'a> {
     pub(crate) active_desktop: u32,
     pub(crate) is_rtl: bool,
     pub(crate) dpi_scale: f32,
+    pub(crate) window_order: Option<&'a StableWindowOrder>,
     pub(crate) time_text: &'a str,
     pub(crate) date_text: &'a str,
     pub(crate) pill_override: Option<&'a str>,
@@ -173,6 +180,7 @@ pub(crate) fn compute_bar_scene(
         active_desktop,
         is_rtl,
         dpi_scale,
+        window_order,
         time_text,
         date_text,
         pill_override,
@@ -304,20 +312,44 @@ pub(crate) fn compute_bar_scene(
         } else {
             0.0
         };
-        let mut entries =
-            merged_taskbar_entries(&cfg.pinned_apps, windows, cfg.taskbar.combine_mode, false);
+        let mut entries = merged_taskbar_entries_ordered(
+            &cfg.pinned_apps,
+            windows,
+            cfg.taskbar.combine_mode,
+            false,
+            window_order,
+        );
         if cfg.taskbar.combine_mode == CombineMode::WhenFull {
             let est_mid = entries.len() as f32 * (slot + label_extra + item_gap.max(0.0));
             if est_mid > max_bar_w * 0.62 {
-                entries = merged_taskbar_entries(
+                entries = merged_taskbar_entries_ordered(
                     &cfg.pinned_apps,
                     windows,
                     cfg.taskbar.combine_mode,
                     true,
+                    window_order,
                 );
             }
         }
+        let mut emitted_pinned = false;
+        let mut emitted_pr_div = false;
         for entry in &entries {
+            if entry.pinned {
+                emitted_pinned = true;
+            } else if emitted_pinned && !emitted_pr_div && cfg.layout.show_dividers {
+                mid_items.push((
+                    NodeKind::Divider,
+                    "div-pinned-running".into(),
+                    (9.0 * scale).max(6.0),
+                    String::new(),
+                    String::new(),
+                    None,
+                    false,
+                    0,
+                    0,
+                ));
+                emitted_pr_div = true;
+            }
             let accent = Color::from_hex(&entry.color_override);
             mid_items.push((
                 NodeKind::AppButton,
@@ -527,12 +559,21 @@ pub(crate) fn compute_bar_scene(
             };
             for (kind, id, raw_w, label, secondary, accent, active, badge, ind) in items {
                 let w = (*raw_w * compress).max(8.0);
-                let raw_rect = Rect::new(
-                    *cursor_x,
-                    bar_rect.y + 4.0,
-                    w,
-                    (bar_rect.height - 8.0).max(16.0),
-                );
+                let raw_rect = if *kind == NodeKind::Divider {
+                    Rect::new(
+                        *cursor_x + (w - 1.0) * 0.5,
+                        bar_rect.y + 10.0,
+                        1.0,
+                        (bar_rect.height - 20.0).max(6.0),
+                    )
+                } else {
+                    Rect::new(
+                        *cursor_x,
+                        bar_rect.y + 4.0,
+                        w,
+                        (bar_rect.height - 8.0).max(16.0),
+                    )
+                };
                 let rect = if is_rtl {
                     raw_rect.mirror_x(bar_rect)
                 } else {
@@ -650,8 +691,13 @@ pub(crate) fn compute_bar_scene(
     }
 
     // Vertical docked edge (Left / Right)
-    let v_entries =
-        merged_taskbar_entries(&cfg.pinned_apps, windows, cfg.taskbar.combine_mode, true);
+    let v_entries = merged_taskbar_entries_ordered(
+        &cfg.pinned_apps,
+        windows,
+        cfg.taskbar.combine_mode,
+        true,
+        window_order,
+    );
     let bar_w = (thickness + 24.0 * dpi)
         .clamp(58.0 * dpi, 136.0)
         .min(screen.width.max(48.0));
@@ -1014,14 +1060,19 @@ pub(crate) fn compute_panel_scene_with_ctx(
             value_0_100: None,
         });
 
-        let eval = eval_start_search(ctx.start_query, ctx.today);
-        let mut top_y = body.y + 52.0;
+        let eval = eval_start_search_all(
+            ctx.start_query,
+            ctx.today,
+            ctx.start_favorites,
+            ctx.installed_apps,
+        );
+        let mut top_y = body.y + 48.0;
 
         if let Some(calc) = eval.calc_text {
             nodes.push(LayoutNode {
                 kind: NodeKind::Card,
                 id: "start:calc".into(),
-                rect: Rect::new(body.x, top_y, body.width, 48.0),
+                rect: Rect::new(body.x, top_y, body.width, 44.0),
                 label: format!("Calculator  {calc}"),
                 secondary: "Press Enter to copy result".into(),
                 accessible_name: calc,
@@ -1033,7 +1084,7 @@ pub(crate) fn compute_panel_scene_with_ctx(
                 truncated: false,
                 value_0_100: None,
             });
-            top_y += 58.0;
+            top_y += 50.0;
         }
         if let Some((secs, ref label)) = eval.timer_secs {
             let lbl = if label.is_empty() {
@@ -1044,7 +1095,7 @@ pub(crate) fn compute_panel_scene_with_ctx(
             nodes.push(LayoutNode {
                 kind: NodeKind::Card,
                 id: "start:timer".into(),
-                rect: Rect::new(body.x, top_y, body.width, 48.0),
+                rect: Rect::new(body.x, top_y, body.width, 44.0),
                 label: format!("Start timer: {lbl} ({secs}s)"),
                 secondary: "Click or press Enter to start".into(),
                 accessible_name: lbl,
@@ -1056,44 +1107,155 @@ pub(crate) fn compute_panel_scene_with_ctx(
                 truncated: false,
                 value_0_100: None,
             });
-            top_y += 58.0;
+            top_y += 50.0;
         }
 
+        let footer_y = body.bottom() - 34.0;
+        let query_empty = ctx.start_query.trim().is_empty();
         let cols = 3usize;
-        let cw = (body.width - 24.0) / 3.0;
-        let ch = 78.0;
-        for (slot_i, &app_idx) in eval.app_indices.iter().take(6).enumerate() {
-            let app = START_APPS[app_idx];
-            let r = slot_i / cols;
-            let c = slot_i % cols;
-            let raw = Rect::new(
-                body.x + c as f32 * (cw + 12.0),
-                top_y + r as f32 * (ch + 12.0),
-                cw,
-                ch,
-            );
-            let rect = if is_rtl { raw.mirror_x(body) } else { raw };
+        let gap = 10.0_f32;
+        let cw = (body.width - gap * (cols as f32 - 1.0)) / cols as f32;
+
+        if query_empty && !ctx.start_favorites.is_empty() {
             nodes.push(LayoutNode {
-                kind: NodeKind::Card,
-                id: format!("launch:{}", app.target),
-                rect,
-                label: app.name.into(),
-                secondary: app.keywords.into(),
-                accessible_name: app.name.into(),
-                accessible_value: app.target.into(),
+                kind: NodeKind::WeekdayHeader,
+                id: "start:lbl-fav".into(),
+                rect: Rect::new(body.x, top_y, body.width, 18.0),
+                label: "Quick launch".into(),
+                secondary: "left".into(),
+                accessible_name: "Quick launch".into(),
+                accessible_value: String::new(),
                 accent: None,
-                active: slot_i == 0,
+                active: true,
                 badge_count: 0,
                 indicator_count: 0,
                 truncated: false,
                 value_0_100: None,
             });
+            top_y += 20.0;
+            let fav_h = 36.0;
+            for (slot_i, app) in ctx.start_favorites.iter().take(6).enumerate() {
+                let r = slot_i / cols;
+                let c = slot_i % cols;
+                let raw = Rect::new(
+                    body.x + c as f32 * (cw + gap),
+                    top_y + r as f32 * (fav_h + 6.0),
+                    cw,
+                    fav_h,
+                );
+                let rect = if is_rtl { raw.mirror_x(body) } else { raw };
+                let (rendered, _) = crate::font::truncate_text(&app.name, rect.width - 44.0, 1);
+                nodes.push(LayoutNode {
+                    kind: NodeKind::Card,
+                    id: format!("launch:{}", app.target),
+                    rect,
+                    label: rendered,
+                    secondary: String::new(),
+                    accessible_name: app.name.clone(),
+                    accessible_value: app.target.clone(),
+                    accent: None,
+                    active: slot_i == 0,
+                    badge_count: 0,
+                    indicator_count: 0,
+                    truncated: false,
+                    value_0_100: None,
+                });
+            }
+            top_y += 2.0 * (fav_h + 6.0) + 6.0;
         }
-        // Bottom settings shortcut button
+
+        let all_count = eval.matched_apps.len();
+        let header_lbl = if query_empty {
+            format!("All apps ({all_count})")
+        } else {
+            format!("Matches ({all_count})")
+        };
+        nodes.push(LayoutNode {
+            kind: NodeKind::WeekdayHeader,
+            id: "start:lbl-all".into(),
+            rect: Rect::new(body.x, top_y, body.width, 18.0),
+            label: header_lbl,
+            secondary: "left".into(),
+            accessible_name: "Installed apps".into(),
+            accessible_value: format!("{all_count}"),
+            accent: None,
+            active: true,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
+        top_y += 20.0;
+
+        let avail_h = (footer_y - 8.0 - top_y).max(40.0);
+        let row_h = 44.0_f32;
+        let visible_rows = ((avail_h + 6.0) / (row_h + 6.0)).floor().max(1.0) as usize;
+        let page_items = visible_rows * cols;
+        let max_scroll = all_count.saturating_sub(page_items);
+        let clamped_scroll = (ctx.start_scroll.min(max_scroll) / cols) * cols;
+
+        if all_count == 0 {
+            let empty_msg = if query_empty {
+                "No Start Menu shortcuts scanned — click Refresh"
+            } else {
+                "No matching apps"
+            };
+            nodes.push(LayoutNode {
+                kind: NodeKind::Card,
+                id: "start:empty".into(),
+                rect: Rect::new(body.x, top_y, body.width, 46.0),
+                label: empty_msg.into(),
+                secondary: String::new(),
+                accessible_name: empty_msg.into(),
+                accessible_value: String::new(),
+                accent: None,
+                active: false,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: false,
+                value_0_100: None,
+            });
+        } else {
+            for (slot_i, app) in eval
+                .matched_apps
+                .iter()
+                .skip(clamped_scroll)
+                .take(page_items)
+                .enumerate()
+            {
+                let r = slot_i / cols;
+                let c = slot_i % cols;
+                let raw = Rect::new(
+                    body.x + c as f32 * (cw + gap),
+                    top_y + r as f32 * (row_h + 6.0),
+                    cw,
+                    row_h,
+                );
+                let rect = if is_rtl { raw.mirror_x(body) } else { raw };
+                let (rendered, _) = crate::font::truncate_text(&app.name, rect.width - 46.0, 1);
+                nodes.push(LayoutNode {
+                    kind: NodeKind::Card,
+                    id: format!("launch:{}", app.target),
+                    rect,
+                    label: rendered,
+                    secondary: app.keywords.clone(),
+                    accessible_name: app.name.clone(),
+                    accessible_value: app.target.clone(),
+                    accent: None,
+                    active: !query_empty && slot_i == 0,
+                    badge_count: 0,
+                    indicator_count: 0,
+                    truncated: false,
+                    value_0_100: None,
+                });
+            }
+        }
+
+        // Bottom settings + refresh + paging controls
         nodes.push(LayoutNode {
             kind: NodeKind::Button,
             id: "start:open-settings".into(),
-            rect: Rect::new(body.x, body.bottom() - 34.0, 148.0, 32.0),
+            rect: Rect::new(body.x, footer_y, 128.0, 32.0),
             label: loc.t("nav.settings").into(),
             secondary: String::new(),
             accessible_name: loc.t("nav.settings").into(),
@@ -1105,6 +1267,69 @@ pub(crate) fn compute_panel_scene_with_ctx(
             truncated: false,
             value_0_100: None,
         });
+        nodes.push(LayoutNode {
+            kind: NodeKind::Button,
+            id: "start:refresh".into(),
+            rect: Rect::new(body.x + 138.0, footer_y, 92.0, 32.0),
+            label: "Refresh".into(),
+            secondary: String::new(),
+            accessible_name: "Refresh app list".into(),
+            accessible_value: String::new(),
+            accent: None,
+            active: false,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
+        if all_count > page_items {
+            let end_idx = (clamped_scroll + page_items).min(all_count);
+            nodes.push(LayoutNode {
+                kind: NodeKind::WeekdayHeader,
+                id: "start:page-info".into(),
+                rect: Rect::new(body.right() - 208.0, footer_y + 4.0, 118.0, 24.0),
+                label: format!("{}-{end_idx} of {all_count}", clamped_scroll + 1),
+                secondary: String::new(),
+                accessible_name: "Page range".into(),
+                accessible_value: String::new(),
+                accent: None,
+                active: false,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: false,
+                value_0_100: None,
+            });
+            nodes.push(LayoutNode {
+                kind: NodeKind::Button,
+                id: "start:prev".into(),
+                rect: Rect::new(body.right() - 82.0, footer_y, 38.0, 32.0),
+                label: "<".into(),
+                secondary: String::new(),
+                accessible_name: "Previous apps".into(),
+                accessible_value: String::new(),
+                accent: None,
+                active: clamped_scroll > 0,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: false,
+                value_0_100: None,
+            });
+            nodes.push(LayoutNode {
+                kind: NodeKind::Button,
+                id: "start:next".into(),
+                rect: Rect::new(body.right() - 38.0, footer_y, 38.0, 32.0),
+                label: ">".into(),
+                secondary: String::new(),
+                accessible_name: "Next apps".into(),
+                accessible_value: String::new(),
+                accent: None,
+                active: end_idx < all_count,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: false,
+                value_0_100: None,
+            });
+        }
     } else if view_name == "widgets" {
         let hijri = ctx.today.to_hijri();
         let cal_sub = if cfg.widgets.lunar_calendar {

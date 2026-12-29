@@ -163,14 +163,118 @@ pub struct TaskbarEntry {
     pub windows: Vec<WindowInfo>,
 }
 
+/// Tracks stable first-seen / creation order for unpinned running windows and
+/// app identities so `EnumWindows` Z-order changes (Alt-Tab) never swap taskbar
+/// icon positions.
+#[derive(Debug, Clone, Default)]
+pub struct StableWindowOrder {
+    app_order: Vec<String>,
+    hwnd_order: Vec<u64>,
+}
+
+impl StableWindowOrder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Updates tracked order using current live windows (appending newly opened
+    /// apps/windows to the end and pruning closed ones; never re-sorting existing slots).
+    pub fn sync(&mut self, windows: &[WindowInfo]) {
+        self.sync_with_creation_times(windows, &[]);
+    }
+
+    /// Updates tracked order, sorting any newly discovered windows among
+    /// themselves by `(creation_time, hwnd)` (useful on initial startup snapshot
+    /// when `EnumWindows` returns existing windows in Z-order).
+    pub fn sync_with_creation_times(
+        &mut self,
+        windows: &[WindowInfo],
+        creation_times: &[(u64, u64)],
+    ) {
+        let live_hwnds: Vec<u64> = windows.iter().map(|w| w.hwnd).collect();
+        self.hwnd_order.retain(|h| live_hwnds.contains(h));
+
+        let mut new_wins: Vec<&WindowInfo> = windows
+            .iter()
+            .filter(|w| !self.hwnd_order.contains(&w.hwnd))
+            .collect();
+        let created_of = |hwnd: u64| -> u64 {
+            creation_times
+                .iter()
+                .find(|(h, _)| *h == hwnd)
+                .map(|(_, t)| *t)
+                .unwrap_or(0)
+        };
+        new_wins.sort_by_key(|w| {
+            let ct = created_of(w.hwnd);
+            (if ct == 0 { u64::MAX } else { ct }, w.hwnd)
+        });
+        for w in new_wins {
+            self.hwnd_order.push(w.hwnd);
+            let app_key = w.app_id.to_ascii_lowercase();
+            if !app_key.is_empty() && !self.app_order.contains(&app_key) {
+                self.app_order.push(app_key);
+            }
+        }
+
+        let live_apps: Vec<String> = windows
+            .iter()
+            .map(|w| w.app_id.to_ascii_lowercase())
+            .collect();
+        self.app_order.retain(|a| live_apps.contains(a));
+    }
+
+    pub fn hwnd_rank(&self, hwnd: u64) -> usize {
+        self.hwnd_order
+            .iter()
+            .position(|&h| h == hwnd)
+            .unwrap_or(usize::MAX)
+    }
+
+    pub fn app_rank(&self, app_id: &str) -> usize {
+        let key = app_id.to_ascii_lowercase();
+        self.app_order
+            .iter()
+            .position(|a| a == &key)
+            .unwrap_or(usize::MAX)
+    }
+
+    pub fn order_windows(&self, windows: &[WindowInfo]) -> Vec<WindowInfo> {
+        let mut sorted = windows.to_vec();
+        sorted.sort_by_key(|w| (self.hwnd_rank(w.hwnd), w.hwnd));
+        sorted
+    }
+}
+
 /// Merges pinned applications with live running windows according to `CombineMode`.
-/// Pinned apps stay in user order; unpinned running apps append cleanly afterward.
+/// Pinned apps stay in fixed config order; unpinned running apps appear strictly
+/// afterward in stable creation / first-seen order.
 pub fn merged_taskbar_entries(
     pinned: &[PinnedAppConfig],
     windows: &[WindowInfo],
     combine: CombineMode,
     bar_is_full: bool,
 ) -> Vec<TaskbarEntry> {
+    merged_taskbar_entries_ordered(pinned, windows, combine, bar_is_full, None)
+}
+
+/// Same as [`merged_taskbar_entries`], using `order` to guarantee Z-order focus
+/// changes (Alt-Tab) never swap taskbar buttons.
+pub fn merged_taskbar_entries_ordered(
+    pinned: &[PinnedAppConfig],
+    windows: &[WindowInfo],
+    combine: CombineMode,
+    bar_is_full: bool,
+    order: Option<&StableWindowOrder>,
+) -> Vec<TaskbarEntry> {
+    let ordered_windows;
+    let wins: &[WindowInfo] = if let Some(ord) = order {
+        ordered_windows = ord.order_windows(windows);
+        &ordered_windows
+    } else {
+        windows
+    };
+
     let mut entries: Vec<TaskbarEntry> = pinned
         .iter()
         .map(|p| TaskbarEntry {
@@ -194,7 +298,7 @@ pub fn merged_taskbar_entries(
     };
 
     let mut ungrouped_windows = Vec::new();
-    for w in windows {
+    for w in wins {
         if let Some(pin_slot) = entries
             .iter_mut()
             .find(|e| e.pinned && window_matches_pin(w, &e.id, &e.executable))
@@ -216,12 +320,13 @@ pub fn merged_taskbar_entries(
     }
 
     let groups = group_windows(&ungrouped_windows, combine, bar_is_full);
+    let mut running_entries = Vec::with_capacity(groups.len());
     for g in groups {
         let first = g.windows.first();
         let exe = first.map(|w| w.exe_name.clone()).unwrap_or_default();
         let active = g.windows.iter().any(|w| w.active);
         let all_min = !g.windows.is_empty() && g.windows.iter().all(|w| w.minimized);
-        entries.push(TaskbarEntry {
+        running_entries.push(TaskbarEntry {
             id: format!("run:{}", g.key),
             app_id: g.app_id,
             display_name: g.display_label,
@@ -235,6 +340,19 @@ pub fn merged_taskbar_entries(
         });
     }
 
+    if let Some(ord) = order {
+        running_entries.sort_by_key(|e| {
+            let first_hwnd = e.windows.first().map(|w| w.hwnd).unwrap_or(u64::MAX);
+            (
+                ord.app_rank(&e.app_id),
+                ord.hwnd_rank(first_hwnd),
+                first_hwnd,
+            )
+        });
+    }
+
+    entries.extend(running_entries);
+
     for e in &mut entries {
         if !e.windows.is_empty() {
             e.all_minimized = e.windows.iter().all(|w| w.minimized);
@@ -244,27 +362,83 @@ pub fn merged_taskbar_entries(
 }
 
 fn window_matches_pin(w: &WindowInfo, pin_id: &str, pin_exe: &str) -> bool {
-    let exe_low = pin_exe.to_ascii_lowercase();
+    let pin_low = pin_exe.trim().replace('/', "\\").to_ascii_lowercase();
     let base_exe = w.exe_name.to_ascii_lowercase();
     let app_low = w.app_id.to_ascii_lowercase();
-    let id_low = pin_id.to_ascii_lowercase();
-    (!exe_low.is_empty() && base_exe == exe_low)
-        || (!exe_low.is_empty() && app_low.contains(&exe_low))
-        || (!id_low.is_empty() && app_low == id_low)
-        || (id_low == "settings" && base_exe == "systemsettings.exe")
+    let id_low = pin_id.trim().to_ascii_lowercase();
+
+    // 1. Exact stable App ID / AUMID / prefixed path match.
+    if !pin_low.is_empty()
+        && (pin_low.starts_with("aumid:")
+            || pin_low.starts_with("path:")
+            || pin_low.starts_with("exe:"))
+    {
+        return app_low == pin_low;
+    }
+    if !id_low.is_empty() && app_low == id_low {
+        return true;
+    }
+    // 2. When pinned with a full executable path, match strictly by normalized full path.
+    if pin_low.contains('\\') {
+        let want_path = format!("path:{pin_low}");
+        if app_low == want_path {
+            return true;
+        }
+        if !app_low.starts_with("path:")
+            && let Some(pin_base) = pin_low.rsplit('\\').next()
+        {
+            return !pin_base.is_empty() && base_exe == pin_base;
+        }
+        return false;
+    }
+    // 3. When pinned with a bare executable name, match strictly by exact basename.
+    if !pin_low.is_empty() && base_exe == pin_low {
+        return true;
+    }
+    // 4. Explicit Windows Settings host mapping.
+    id_low == "settings"
+        && (base_exe == "systemsettings.exe" || app_low.contains("windows.immersivecontrolpanel"))
 }
 
 /// Toggles pin state for an app entry. Returns `true` if now pinned, `false` if unpinned.
 pub fn pin_or_unpin_app(pinned: &mut Vec<PinnedAppConfig>, entry: &TaskbarEntry) -> bool {
+    pin_or_unpin_app_with_path(pinned, entry, None)
+}
+
+/// Toggles pin state, storing `full_exe_path` when available so unpinned apps
+/// (e.g. Brave, Chrome, VS Code) relaunch and deduplicate reliably.
+pub fn pin_or_unpin_app_with_path(
+    pinned: &mut Vec<PinnedAppConfig>,
+    entry: &TaskbarEntry,
+    full_exe_path: Option<&str>,
+) -> bool {
+    let norm_full = full_exe_path
+        .map(|p| p.trim().replace('/', "\\").to_ascii_lowercase())
+        .unwrap_or_default();
     if let Some(pos) = pinned.iter().position(|p| {
+        let p_norm = p.executable.trim().replace('/', "\\").to_ascii_lowercase();
+        let p_base = p_norm.rsplit('\\').next().unwrap_or(&p_norm);
+        let e_base = entry
+            .executable
+            .trim()
+            .replace('/', "\\")
+            .rsplit('\\')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         p.id == entry.id
-            || (!entry.executable.is_empty()
-                && p.executable.eq_ignore_ascii_case(&entry.executable))
+            || (!norm_full.is_empty() && p_norm == norm_full)
+            || (!p_norm.contains('\\') && !e_base.is_empty() && p_base == e_base)
     }) {
         pinned.remove(pos);
         return false;
     }
-    let clean_id = strip_exe_ext(&entry.executable).to_ascii_lowercase();
+    let clean_exe = full_exe_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&entry.executable);
+    let base = clean_exe.rsplit(['\\', '/']).next().unwrap_or(clean_exe);
+    let clean_id = strip_exe_ext(base).to_ascii_lowercase();
     let id = if clean_id.is_empty() {
         entry.app_id.clone()
     } else {
@@ -273,11 +447,44 @@ pub fn pin_or_unpin_app(pinned: &mut Vec<PinnedAppConfig>, entry: &TaskbarEntry)
     pinned.push(PinnedAppConfig {
         id,
         display_name: entry.display_name.clone(),
-        executable: entry.executable.clone(),
+        executable: clean_exe.to_string(),
         color_override: entry.color_override.clone(),
         badge_count: 0,
     });
     true
+}
+
+/// Filters common non-app shortcuts (`Uninstall`, `Readme`, `Website`, etc.)
+/// when scanning Windows Start Menu folders.
+pub fn is_junk_start_shortcut(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    const JUNK_TERMS: &[&str] = &[
+        "uninstall",
+        "remove ",
+        "readme",
+        "read me",
+        "release notes",
+        "changelog",
+        "change log",
+        "website",
+        "web site",
+        "homepage",
+        "visit ",
+        "donate",
+        "documentation",
+        "license",
+        "update checker",
+        "report a bug",
+        "bug report",
+        "faq",
+        "user manual",
+        "reference manual",
+        "help file",
+    ];
+    JUNK_TERMS.iter().any(|term| low.contains(term))
 }
 
 /// Reorders a pinned application button cleanly.

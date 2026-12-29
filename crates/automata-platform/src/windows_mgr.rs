@@ -3,7 +3,7 @@
 
 use automata_core::{WindowInfo, detect_call_app, is_valid_http_url, resolve_app_identity};
 use automata_shapes::Rect;
-use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, RECT};
+use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, PROPERTYKEY, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -353,9 +354,9 @@ pub fn open_network_settings(page: &str) -> Result<(), String> {
     }
 }
 
-/// Safely launches an allowlisted shell app name (`explorer.exe`, `wt.exe`,
-/// `msedge.exe`, `calc.exe`, `notepad.exe`), `ms-settings:` URI, or an existing
-/// local `.exe` path. Rejects arbitrary scripts or unsafe URI schemes.
+/// Safely launches an allowlisted shell app name, trusted Start Menu `.lnk`
+/// shortcut, `shell:AppsFolder\<id>` UWP target, `ms-settings:` URI, or an
+/// existing local `.exe` path. Rejects arbitrary scripts or unsafe URI schemes.
 pub fn launch_app(target: &str) -> Result<(), String> {
     let trimmed = target.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -365,12 +366,23 @@ pub fn launch_app(target: &str) -> Result<(), String> {
     if lower.starts_with("ms-settings:") || is_valid_http_url(trimmed) {
         return open_safe_uri(trimmed);
     }
-    let allowlisted = matches!(
+    let allowlisted_exe = matches!(
         lower.as_str(),
-        "explorer.exe" | "wt.exe" | "msedge.exe" | "calc.exe" | "notepad.exe" | "taskmgr.exe"
+        "explorer.exe"
+            | "wt.exe"
+            | "msedge.exe"
+            | "brave.exe"
+            | "chrome.exe"
+            | "firefox.exe"
+            | "calc.exe"
+            | "notepad.exe"
+            | "taskmgr.exe"
     );
-    let existing_exe = lower.ends_with(".exe") && std::path::Path::new(trimmed).exists();
-    if !allowlisted && !existing_exe {
+    let path = std::path::Path::new(trimmed);
+    let existing_exe = lower.ends_with(".exe") && path.exists();
+    let trusted_lnk = crate::start_apps::is_trusted_start_shortcut(path);
+    let safe_uwp = crate::start_apps::is_safe_apps_folder_uri(trimmed);
+    if !allowlisted_exe && !existing_exe && !trusted_lnk && !safe_uwp {
         return Err(format!("Blocked non-allowlisted launch target: {trimmed}"));
     }
     let wide = HSTRING::from(trimmed);
@@ -379,6 +391,34 @@ pub fn launch_app(target: &str) -> Result<(), String> {
         Err(format!("ShellExecuteW failed with code {}", res.0 as isize))
     } else {
         Ok(())
+    }
+}
+
+/// Returns the owning process creation time (`FILETIME` 100ns ticks) for `hwnd`,
+/// or `0` if unavailable. Used at startup to sort running windows by launch order
+/// rather than Z-order.
+pub fn query_process_creation_time(hwnd_raw: u64) -> u64 {
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return 0;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return 0;
+        };
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if ok {
+            ((created.dwHighDateTime as u64) << 32) | (created.dwLowDateTime as u64)
+        } else {
+            0
+        }
     }
 }
 

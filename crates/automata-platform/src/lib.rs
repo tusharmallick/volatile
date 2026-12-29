@@ -16,6 +16,7 @@ pub mod ocr;
 pub mod overlay;
 pub mod paths;
 pub mod recovery;
+pub mod start_apps;
 pub mod virtual_desktops;
 pub mod windows_mgr;
 pub mod winevent;
@@ -49,12 +50,17 @@ pub use recovery::{
     RecoveryState, hide_native_taskbars, is_explorer_taskbar_missing, is_native_taskbar_visible,
     restore_native_taskbars,
 };
+pub use start_apps::{
+    InstalledApp, detect_default_browser, enumerate_installed_apps, is_safe_apps_folder_uri,
+    is_trusted_start_shortcut,
+};
 pub use virtual_desktops::{is_window_on_current_desktop, window_desktop_id};
 pub use windows_mgr::{
     MonitorDescriptor, activate_window, bring_call_app_forward, clamp_rect_to_monitors,
     close_window, enumerate_monitors, enumerate_windows, extract_window_icon_rgba,
     is_foreground_fullscreen, launch_app, minimize_window, open_cast_settings,
-    open_network_settings, open_safe_uri, open_sound_settings, query_process_exe_path_for_hwnd,
+    open_network_settings, open_safe_uri, open_sound_settings, query_process_creation_time,
+    query_process_exe_path_for_hwnd,
 };
 pub use winevent::WinEventWatcher;
 

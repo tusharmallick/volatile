@@ -133,7 +133,8 @@ pub(crate) fn unix_now_s() -> u64 {
         .unwrap_or(0)
 }
 
-/// Quick launch app entry for Start search.
+/// Quick launch app entry for legacy unit tests.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StartAppEntry {
     pub(crate) name: &'static str,
@@ -141,6 +142,7 @@ pub(crate) struct StartAppEntry {
     pub(crate) keywords: &'static str,
 }
 
+#[cfg(test)]
 pub(crate) const START_APPS: [StartAppEntry; 7] = [
     StartAppEntry {
         name: "Explorer",
@@ -179,15 +181,134 @@ pub(crate) const START_APPS: [StartAppEntry; 7] = [
     },
 ];
 
+/// Dynamic launch entry for Start Menu (quick-launch favorites or scanned apps).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartAppItem {
+    pub(crate) name: String,
+    pub(crate) target: String,
+    pub(crate) keywords: String,
+}
+
+/// Builds the 6 Quick Launch cards using the detected default browser instead
+/// of hardcoding Microsoft Edge.
+pub(crate) fn build_quick_launch_favorites(
+    default_browser: Option<(&str, &str)>,
+    installed: &[StartAppItem],
+) -> Vec<StartAppItem> {
+    let (browser_name, browser_exe) = default_browser.unwrap_or(("Edge", "msedge.exe"));
+    // Prefer the user's real Start Menu shortcut for the detected browser if present.
+    let browser_target = installed
+        .iter()
+        .find(|a| {
+            a.name.eq_ignore_ascii_case(browser_name)
+                || a.name
+                    .to_ascii_lowercase()
+                    .starts_with(&browser_name.to_ascii_lowercase())
+        })
+        .map(|a| a.target.clone())
+        .unwrap_or_else(|| browser_exe.to_string());
+
+    vec![
+        StartAppItem {
+            name: "Explorer".into(),
+            target: "explorer.exe".into(),
+            keywords: "files folders".into(),
+        },
+        StartAppItem {
+            name: "Terminal".into(),
+            target: "wt.exe".into(),
+            keywords: "shell powershell cmd".into(),
+        },
+        StartAppItem {
+            name: browser_name.into(),
+            target: browser_target,
+            keywords: "browser web internet".into(),
+        },
+        StartAppItem {
+            name: "Settings".into(),
+            target: "ms-settings:".into(),
+            keywords: "system preferences".into(),
+        },
+        StartAppItem {
+            name: "Calculator".into(),
+            target: "calc.exe".into(),
+            keywords: "math numbers".into(),
+        },
+        StartAppItem {
+            name: "Notepad".into(),
+            target: "notepad.exe".into(),
+            keywords: "text notes editor".into(),
+        },
+    ]
+}
+
+/// Evaluates Start menu search text across calculator, natural-language timers,
+/// quick-launch favorites, and the full scanned installed-app index.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StartSearchAllResult {
+    pub(crate) calc_text: Option<String>,
+    pub(crate) timer_secs: Option<(u64, String)>,
+    pub(crate) matched_apps: Vec<StartAppItem>,
+}
+
+pub(crate) fn eval_start_search_all(
+    query: &str,
+    today: SimpleDate,
+    favorites: &[StartAppItem],
+    installed: &[StartAppItem],
+) -> StartSearchAllResult {
+    let q = query.trim();
+    if q.is_empty() {
+        return StartSearchAllResult {
+            calc_text: None,
+            timer_secs: None,
+            matched_apps: installed.to_vec(),
+        };
+    }
+    let calc_text = evaluate_query(q, today).map(|r| format!("= {}", r.format_compact()));
+    let timer_secs = parse_timer(q).map(|t| (t.duration_secs, t.label));
+
+    let mut pool: Vec<StartAppItem> = Vec::with_capacity(favorites.len() + installed.len());
+    for item in favorites.iter().chain(installed.iter()) {
+        if !pool
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&item.name) && p.target == item.target)
+        {
+            pool.push(item.clone());
+        }
+    }
+    let candidates: Vec<SearchCandidate<'_>> = pool
+        .iter()
+        .map(|a| SearchCandidate {
+            id: &a.target,
+            name: &a.name,
+            keywords: &a.keywords,
+        })
+        .collect();
+    let matched_apps = rank_matches(q, &candidates)
+        .into_iter()
+        .map(|(i, _)| pool[i].clone())
+        .collect();
+
+    StartSearchAllResult {
+        calc_text,
+        timer_secs,
+        matched_apps,
+    }
+}
+
 /// Evaluates Start menu search text into optional calc result, timer preview,
-/// and ranked app hits.
+/// and ranked app hits (retained for unit tests).
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StartSearchResult {
     pub(crate) calc_text: Option<String>,
     pub(crate) timer_secs: Option<(u64, String)>,
+    #[allow(dead_code)]
     pub(crate) app_indices: Vec<usize>,
 }
 
+#[cfg(test)]
 pub(crate) fn eval_start_search(query: &str, today: SimpleDate) -> StartSearchResult {
     let q = query.trim();
     if q.is_empty() {

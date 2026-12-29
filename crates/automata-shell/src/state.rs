@@ -7,32 +7,34 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use automata_core::{
-    Catalog, Config, Localizer, SettingsPage, SimpleDate, TaskbarEntry, WindowInfo,
-    catalog_filename, merged_taskbar_entries, pin_or_unpin_app,
+    Catalog, Config, Localizer, SettingsPage, SimpleDate, StableWindowOrder, TaskbarEntry,
+    WindowInfo, catalog_filename, merged_taskbar_entries_ordered, pin_or_unpin_app_with_path,
 };
 use automata_motion::MotionPolicy;
 use automata_platform::{
     AppBarSpec, AppPaths, ClipboardStore, LocalClockSnapshot, MonitorDescriptor, OverlayEvent,
     OverlayFrame, OverlayOutput, PopupUpdate, RecoveryState, activate_window,
-    active_high_contrast_palette, clamp_rect_to_monitors, enumerate_monitors, enumerate_windows,
-    extract_window_icon_rgba, get_master_volume, hide_native_taskbars, launch_app, minimize_window,
-    open_network_settings, open_safe_uri, open_sound_settings, prefers_reduced_motion,
-    query_network_status, query_process_exe_path_for_hwnd, query_tablet_posture,
+    active_high_contrast_palette, clamp_rect_to_monitors, detect_default_browser,
+    enumerate_installed_apps, enumerate_monitors, enumerate_windows, extract_window_icon_rgba,
+    get_master_volume, hide_native_taskbars, launch_app, minimize_window, open_network_settings,
+    open_safe_uri, open_sound_settings, prefers_reduced_motion, query_network_status,
+    query_process_creation_time, query_process_exe_path_for_hwnd, query_tablet_posture,
     read_clipboard_text, restore_native_taskbars, run_layered_overlay_with_appbar, set_master_mute,
     set_master_volume, system_uses_light_theme, windows_accent_color, write_clipboard_text,
 };
 use automata_shapes::{Color, Edge, Palette, Rect, ThemeMode, generate_palette};
 
 use crate::animator::ShellAnimator;
-use crate::canvas::{render_scene, render_scene_ex, render_scene_fx};
+use crate::canvas::{render_scene, render_scene_ex};
 use crate::cli::RenderArgs;
 use crate::layout::{
     BarDynamic, PanelContext, ViewScene, compute_bar_scene, compute_panel_scene,
     compute_panel_scene_with_ctx,
 };
 use crate::panels::{
-    ActivePanel, ActiveTimer, START_APPS, TodoItem, apply_setting_interaction, build_clipboard_qr,
-    eval_start_search, load_todos, page_from_slug, reset_page, save_config, save_todos, unix_now_s,
+    ActivePanel, ActiveTimer, StartAppItem, TodoItem, apply_setting_interaction,
+    build_clipboard_qr, build_quick_launch_favorites, eval_start_search_all, load_todos,
+    page_from_slug, reset_page, save_config, save_todos, unix_now_s,
 };
 use crate::png::write_rgba_png;
 
@@ -111,6 +113,7 @@ pub(crate) fn run_offline_render(args: &RenderArgs) -> Result<(), String> {
                 active_desktop: 0,
                 is_rtl,
                 dpi_scale: 1.0,
+                window_order: None,
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -119,6 +122,47 @@ pub(crate) fn run_offline_render(args: &RenderArgs) -> Result<(), String> {
             },
         );
         (1280, 88, sc)
+    } else if args.view == "start" {
+        let favs = build_quick_launch_favorites(None, &[]);
+        let sample_apps = vec![
+            StartAppItem {
+                name: "Brave".into(),
+                target: "brave.exe".into(),
+                keywords: "Browser".into(),
+            },
+            StartAppItem {
+                name: "Chrome".into(),
+                target: "chrome.exe".into(),
+                keywords: "Browser".into(),
+            },
+            StartAppItem {
+                name: "Command Prompt".into(),
+                target: "cmd.exe".into(),
+                keywords: "Windows System".into(),
+            },
+            StartAppItem {
+                name: "PowerShell".into(),
+                target: "powershell.exe".into(),
+                keywords: "Windows PowerShell".into(),
+            },
+            StartAppItem {
+                name: "Spotify".into(),
+                target: "shell:AppsFolder\\Spotify".into(),
+                keywords: "App Store UWP".into(),
+            },
+            StartAppItem {
+                name: "Visual Studio Code".into(),
+                target: "code.exe".into(),
+                keywords: "Development".into(),
+            },
+        ];
+        let ctx = PanelContext {
+            start_favorites: &favs,
+            installed_apps: &sample_apps,
+            ..PanelContext::default()
+        };
+        let sc = compute_panel_scene_with_ctx(&args.view, 720, 490, &cfg, &loc, is_rtl, &ctx);
+        (720, 490, sc)
     } else {
         let sc = compute_panel_scene(&args.view, 920, 560, &cfg, &loc, is_rtl);
         (920, 560, sc)
@@ -165,8 +209,13 @@ struct LiveShell {
     animator: ShellAnimator,
     clock: LocalClockSnapshot,
     windows: Vec<WindowInfo>,
+    window_order: StableWindowOrder,
     merged_entries: Vec<TaskbarEntry>,
     icon_cache: HashMap<String, (u32, u32, Vec<u8>)>,
+    start_icon_cache: HashMap<String, (u32, u32, Vec<u8>)>,
+    start_favorites: Vec<StartAppItem>,
+    installed_apps: Vec<StartAppItem>,
+    start_scroll: usize,
     monitors: Vec<MonitorDescriptor>,
     monitor_bounds: Rect,
     dpi_scale: f32,
@@ -216,14 +265,15 @@ impl LiveShell {
         self.animator.set_policy(policy);
     }
 
-    /// Recomputes merged taskbar entries and extracts native HICONs strictly
-    /// on demand (startup + WinEvent notifications, zero polling).
+    /// Recomputes merged taskbar entries in stable non-Z-order order and extracts
+    /// native HICONs strictly on demand (startup + WinEvent notifications, zero polling).
     fn sync_entries_and_icons(&mut self) {
-        self.merged_entries = merged_taskbar_entries(
+        self.merged_entries = merged_taskbar_entries_ordered(
             &self.cfg.pinned_apps,
             &self.windows,
             self.cfg.taskbar.combine_mode,
             false,
+            Some(&self.window_order),
         );
         for entry in &self.merged_entries {
             if let Some(first_win) = entry.windows.first()
@@ -238,6 +288,40 @@ impl LiveShell {
                 {
                     self.icon_cache.insert(entry.app_id.clone(), icon);
                 }
+            }
+        }
+    }
+
+    fn refresh_installed_apps(&mut self) {
+        let scanned: Vec<StartAppItem> = enumerate_installed_apps()
+            .into_iter()
+            .map(|a| StartAppItem {
+                name: a.name,
+                target: a.target,
+                keywords: a.keywords,
+            })
+            .collect();
+        let default_browser = detect_default_browser();
+        self.start_favorites = build_quick_launch_favorites(
+            default_browser
+                .as_ref()
+                .map(|(n, e)| (n.as_str(), e.as_str())),
+            &scanned,
+        );
+        self.installed_apps = scanned;
+        self.start_scroll = 0;
+    }
+
+    fn ensure_start_card_icons(&mut self, scene: &ViewScene) {
+        for node in &scene.nodes {
+            if let Some(target) = node.id.strip_prefix("launch:")
+                && !self.start_icon_cache.contains_key(target)
+                && self.start_icon_cache.len() < 128
+                && !target.starts_with("ms-settings:")
+                && !target.starts_with("shell:")
+                && let Some(icon) = extract_window_icon_rgba(0, Some(target), 32)
+            {
+                self.start_icon_cache.insert(target.to_string(), icon);
             }
         }
     }
@@ -337,6 +421,7 @@ impl LiveShell {
                 active_desktop: 0,
                 is_rtl: self.is_rtl(),
                 dpi_scale: self.dpi_scale,
+                window_order: Some(&self.window_order),
                 time_text: &time_txt,
                 date_text: &date_txt,
                 pill_override: timer_str.as_deref(),
@@ -367,7 +452,7 @@ impl LiveShell {
     fn popup_dimensions(panel: ActivePanel) -> (u32, u32) {
         match panel {
             ActivePanel::Settings(_) => (880, 540),
-            ActivePanel::Start => (680, 440),
+            ActivePanel::Start => (720, 490),
             ActivePanel::Widgets => (720, 460),
             ActivePanel::QuickSettings => (560, 420),
             ActivePanel::Clock => (620, 440),
@@ -435,6 +520,9 @@ impl LiveShell {
             cal_year: self.cal_year,
             cal_month: self.cal_month,
             start_query: &self.start_query,
+            start_favorites: &self.start_favorites,
+            installed_apps: &self.installed_apps,
+            start_scroll: self.start_scroll,
             todos: &self.todos,
             volume_pct: self.volume_pct,
             muted: self.muted,
@@ -455,7 +543,23 @@ impl LiveShell {
             self.is_rtl(),
             &ctx,
         );
-        let canvas = render_scene_fx(&scene, &self.cfg, &self.palette, false, Some(&fx), alpha);
+        if panel == ActivePanel::Start {
+            self.ensure_start_card_icons(&scene);
+        }
+        let popup_icons = if panel == ActivePanel::Start {
+            Some(&self.start_icon_cache)
+        } else {
+            None
+        };
+        let canvas = render_scene_ex(
+            &scene,
+            &self.cfg,
+            &self.palette,
+            false,
+            Some(&fx),
+            alpha,
+            popup_icons,
+        );
         self.popup_scene = Some(scene);
         PopupUpdate::Show {
             frame: OverlayFrame {
@@ -610,7 +714,15 @@ impl LiveShell {
                         .find(|e| e.id == entry_id)
                         .cloned()
                 {
-                    let now_pinned = pin_or_unpin_app(&mut self.cfg.pinned_apps, &entry);
+                    let full_exe_path = entry
+                        .windows
+                        .first()
+                        .and_then(|w| query_process_exe_path_for_hwnd(w.hwnd));
+                    let now_pinned = pin_or_unpin_app_with_path(
+                        &mut self.cfg.pinned_apps,
+                        &entry,
+                        full_exe_path.as_deref(),
+                    );
                     self.sync_entries_and_icons();
                     self.persist_cfg();
                     self.status_note = if now_pinned {
@@ -681,8 +793,26 @@ impl LiveShell {
                                 Some(ActivePanel::Settings(SettingsPage::Appearance));
                             dirty_popup = true;
                         }
+                        "start:refresh" => {
+                            self.refresh_installed_apps();
+                            self.status_note = format!("{} apps", self.installed_apps.len());
+                            dirty_popup = true;
+                        }
+                        "start:prev" => {
+                            self.start_scroll = self.start_scroll.saturating_sub(3);
+                            dirty_popup = true;
+                        }
+                        "start:next" => {
+                            self.start_scroll = self.start_scroll.saturating_add(3);
+                            dirty_popup = true;
+                        }
                         "start:calc" => {
-                            let eval = eval_start_search(&self.start_query, self.clock.date());
+                            let eval = eval_start_search_all(
+                                &self.start_query,
+                                self.clock.date(),
+                                &self.start_favorites,
+                                &self.installed_apps,
+                            );
                             if let Some(txt) = eval.calc_text {
                                 let clean = txt.trim_start_matches("= ").to_string();
                                 let _ = write_clipboard_text(&clean);
@@ -691,13 +821,19 @@ impl LiveShell {
                             }
                         }
                         "start:timer" => {
-                            let eval = eval_start_search(&self.start_query, self.clock.date());
+                            let eval = eval_start_search_all(
+                                &self.start_query,
+                                self.clock.date(),
+                                &self.start_favorites,
+                                &self.installed_apps,
+                            );
                             if let Some((secs, label)) = eval.timer_secs {
                                 self.active_timer = Some(ActiveTimer {
                                     label,
                                     end_unix_s: unix_now_s() + secs,
                                 });
                                 self.start_query.clear();
+                                self.start_scroll = 0;
                                 self.active_panel = Some(ActivePanel::Clock);
                                 dirty_bar = true;
                                 dirty_popup = true;
@@ -823,7 +959,14 @@ impl LiveShell {
                 }
             }
             OverlayEvent::Wheel { delta } | OverlayEvent::PopupWheel { delta } => {
-                if self.active_panel == Some(ActivePanel::QuickSettings)
+                if self.active_panel == Some(ActivePanel::Start) {
+                    if delta < 0 {
+                        self.start_scroll = self.start_scroll.saturating_add(3);
+                    } else if delta > 0 {
+                        self.start_scroll = self.start_scroll.saturating_sub(3);
+                    }
+                    dirty_popup = true;
+                } else if self.active_panel == Some(ActivePanel::QuickSettings)
                     || self.cfg.taskbar.scroll_on_volume
                 {
                     let step = if delta > 0 { 4i32 } else { -4i32 };
@@ -846,16 +989,23 @@ impl LiveShell {
                 }
                 0x08 if self.active_panel == Some(ActivePanel::Start) => {
                     self.start_query.pop();
+                    self.start_scroll = 0;
                     dirty_popup = true;
                 }
                 0x0D if self.active_panel == Some(ActivePanel::Start) => {
-                    let eval = eval_start_search(&self.start_query, self.clock.date());
+                    let eval = eval_start_search_all(
+                        &self.start_query,
+                        self.clock.date(),
+                        &self.start_favorites,
+                        &self.installed_apps,
+                    );
                     if let Some((secs, label)) = eval.timer_secs {
                         self.active_timer = Some(ActiveTimer {
                             label,
                             end_unix_s: unix_now_s() + secs,
                         });
                         self.start_query.clear();
+                        self.start_scroll = 0;
                         self.active_panel = Some(ActivePanel::Clock);
                         dirty_bar = true;
                         dirty_popup = true;
@@ -864,9 +1014,10 @@ impl LiveShell {
                         let _ = write_clipboard_text(&clean);
                         self.status_note = "Copied!".into();
                         dirty_popup = true;
-                    } else if let Some(&idx) = eval.app_indices.first() {
-                        let _ = launch_app(START_APPS[idx].target);
+                    } else if let Some(first_app) = eval.matched_apps.first() {
+                        let _ = launch_app(&first_app.target);
                         self.start_query.clear();
+                        self.start_scroll = 0;
                         self.active_panel = None;
                         dirty_popup = true;
                     }
@@ -879,6 +1030,7 @@ impl LiveShell {
                     && self.start_query.len() < 64
                 {
                     self.start_query.push(ch);
+                    self.start_scroll = 0;
                     dirty_popup = true;
                 }
             }
@@ -901,6 +1053,7 @@ impl LiveShell {
             }
             OverlayEvent::WindowsChanged => {
                 self.windows = enumerate_windows();
+                self.window_order.sync(&self.windows);
                 self.sync_entries_and_icons();
                 dirty_bar = true;
             }
@@ -1021,6 +1174,12 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
     let clock = LocalClockSnapshot::now();
     let initial_clock_delay = clock.ms_until_next_minute();
     let windows = enumerate_windows();
+    let creation_times: Vec<(u64, u64)> = windows
+        .iter()
+        .map(|w| (w.hwnd, query_process_creation_time(w.hwnd)))
+        .collect();
+    let mut window_order = StableWindowOrder::new();
+    window_order.sync_with_creation_times(&windows, &creation_times);
     let (vol, muted) = get_master_volume().unwrap_or((0.5, false));
     let net = query_network_status();
     let todos = load_todos(&paths.notes_file);
@@ -1033,8 +1192,13 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
         animator: ShellAnimator::new(motion),
         clock,
         windows,
+        window_order,
         merged_entries: Vec::new(),
         icon_cache: HashMap::new(),
+        start_icon_cache: HashMap::new(),
+        start_favorites: Vec::new(),
+        installed_apps: Vec::new(),
+        start_scroll: 0,
         monitors,
         monitor_bounds,
         dpi_scale,
@@ -1073,6 +1237,7 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
             "Offline".into()
         },
     };
+    shell.refresh_installed_apps();
     shell.sync_entries_and_icons();
     let initial_appbar = shell.current_appbar_spec();
     let initial_bar = shell.render_bar();

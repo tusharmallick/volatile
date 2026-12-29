@@ -16,10 +16,10 @@ Last updated: 2026-12-30
 - Toolchain: `rustc 1.101.0` / `cargo 1.101.0` (`x86_64-pc-windows-msvc`), Windows SDK `10.0.26100.0`, VS 18 BuildTools (`14.52.37025`).
 - `cargo fmt --all -- --check`: **clean**.
 - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **clean (0 warnings)**.
-- `cargo test --offline --workspace`: **42 passed, 0 failed** (`automata-motion` 9, `automata-shapes` 6, `automata-core` 9, `automata-platform` 5, `automata-compose` 4, `automata-shell` 9).
-- `cargo build --offline -p automata-shell --profile fast`: **OK** (`target\fast\volatile.exe`, `2,486,272` bytes / ~2.37 MB, static MSVC CRT — verified no `vcruntime140.dll` import).
+- `cargo test --offline --workspace`: **44 passed, 0 failed** (`automata-motion` 9, `automata-shapes` 6, `automata-core` 9, `automata-platform` 5, `automata-compose` 4, `automata-shell` 11).
+- `cargo build --offline -p automata-shell --profile fast`: **OK** (static MSVC CRT, zero `vcruntime140.dll` import).
 - ARM64 target (`aarch64-pc-windows-msvc`): Earlier CI run `#1` (`4a9132f`) passed build & strict `clippy -D warnings` (artifact `621 KB`); updated Priority 0 commit awaits next GitHub Actions run. ARM64 *runtime tests* remain **Not tested** because the CI runner is x64.
-- Offline visual renders verified by inspection: `out.png`, `out-light.png`, `out-ar.png`, `widgets.png`, `clock.png`.
+- Offline visual renders verified by inspection: `out.png`, `out-light.png`, `out-ar.png`, `start.png` (decoupled Quick Launch + All Apps), `widgets.png`, `clock.png`.
 
 ## Priority Status Matrix
 
@@ -27,7 +27,8 @@ Last updated: 2026-12-30
 | --- | --- | --- | --- |
 | Workspace, zero-cost policy, pinned deps, static CRT | Implemented | Tested (build + unit tests + `dumpbin`) | ARM64 runtime unrun |
 | P0.A Event-driven window enumeration, activate/minimize/close (`SetWinEventHook`) | Implemented | Partially tested (unit/build; live desktop soak test pending) | Own/cloaked/shell windows filtered; multi-window picker popover pending |
-| P0.B Pinned + live running apps, multi-signal AUMID identity, native HICON extraction & 128-entry cache, window count badge, right-click pin/unpin | Implemented | Tested in unit/layout tests; live icon extraction smoke pending | Drag-to-reorder UI & context menu popup pending (`reorder_pinned_app` core helper implemented) |
+| P0.B Pinned + live running apps, multi-signal AUMID identity, stable non-Z-order sorting (`StableWindowOrder`), pinned/running divider, native HICON extraction & 128-entry cache, window count badge, right-click pin/unpin (full exe path) | Implemented | Tested in unit/layout tests (`alt_tab_z_order_changes_never_swap_brave_edge_or_chrome`); live icon & Alt-Tab soak pending | Drag-to-reorder UI & context menu popup pending (`reorder_pinned_app` core helper implemented) |
+| P0 Start Menu dynamic app index (`.lnk` Start Menu folders + `shell:AppsFolder` UWP apps + default browser detection + junk filter + scrollable/searchable grid) | Implemented | Unit test (`start_search_decouples_favorites_and_filters_junk_shortcuts`) & `--render start` verified; live Windows `.lnk`/UWP scan pending | Trusted Start Menu `.lnk` and `shell:AppsFolder\` targets allowlisted in `launch_app` |
 | P0.C Positioning on all 4 edges (`Bottom`/`Top`/`Left`/`Right`) + normal-mode `AppBarRegistration` work-area reservation | Implemented | Layout tested across 4 edges & 4 resolutions; live `AppBar` maximize test pending | Separate horizontal/vertical layouts active; maximized-window edge verification pending |
 | P0.D Floating dock (dynamic width, center/left alignment, corner radius, spacing) | Implemented | Tested in unit & render checks | Separate per-island glass mode pending |
 | P0.E Sizing presets + `GetDpiForMonitor` (`MDT_EFFECTIVE_DPI`) scaling | Implemented | Partially tested (`dpi_scale` wired; mixed-DPI live move untested) | Per-monitor independent bar windows pending |

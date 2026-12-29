@@ -435,27 +435,6 @@ pub(crate) fn render_scene(
     render_scene_ex(scene, cfg, palette, preview_wallpaper, None, 1.0, None)
 }
 
-/// Renders a scene with optional live `automata-motion` hover/press spring FX
-/// and panel reveal alpha multiplier.
-pub(crate) fn render_scene_fx(
-    scene: &ViewScene,
-    cfg: &Config,
-    palette: &Palette,
-    preview_wallpaper: bool,
-    fx: Option<&AnimationSnapshot>,
-    master_alpha: f32,
-) -> Canvas {
-    render_scene_ex(
-        scene,
-        cfg,
-        palette,
-        preview_wallpaper,
-        fx,
-        master_alpha,
-        None,
-    )
-}
-
 /// Cached native RGBA8 app icons keyed by resolved app identity or node id.
 pub(crate) type IconMap = HashMap<String, (u32, u32, Vec<u8>)>;
 
@@ -1074,18 +1053,34 @@ pub(crate) fn render_scene_ex(
             NodeKind::Card | NodeKind::SettingRow => {
                 canvas.fill_rounded_rect(r, CornerRadii::uniform(10.0), palette.surface_hover);
                 canvas.stroke_rounded_rect(r, CornerRadii::uniform(10.0), 1.0, palette.divider);
+                let card_icon = if node.kind == NodeKind::Card && node.id.starts_with("launch:") {
+                    icon_map.and_then(|map| {
+                        map.get(&node.id)
+                            .or_else(|| node.id.strip_prefix("launch:").and_then(|k| map.get(k)))
+                    })
+                } else {
+                    None
+                };
+                let text_x = if let Some((iw, ih, rgba)) = card_icon {
+                    let isz = (r.height * 0.56).clamp(16.0, 26.0);
+                    let iy = r.y + (r.height - isz) * 0.5;
+                    canvas.draw_rgba_icon(*iw, *ih, rgba, Rect::new(r.left() + 10.0, iy, isz, isz));
+                    r.left() + 10.0 + isz + 10.0
+                } else {
+                    r.left() + 14.0
+                };
                 canvas.draw_text(
                     &node.label,
-                    (r.left() + 14.0) as i32,
-                    (r.top() + 11.0) as i32,
+                    text_x as i32,
+                    (r.top() + if r.height < 48.0 { 10.0 } else { 11.0 }) as i32,
                     1,
                     palette.text_primary,
                 );
-                if !node.secondary.is_empty() {
+                if !node.secondary.is_empty() && r.height >= 44.0 {
                     let sx = if r.width > 260.0 && node.kind == NodeKind::SettingRow {
-                        (r.right() - 120.0).max(r.left() + 14.0)
+                        (r.right() - 120.0).max(text_x)
                     } else {
-                        r.left() + 14.0
+                        text_x
                     };
                     let sy = if r.width > 260.0 && node.kind == NodeKind::SettingRow {
                         r.top() + 11.0

@@ -16,9 +16,11 @@ pub mod search;
 pub mod settings;
 
 pub use apps::{
-    AppGroup, AudioDevice, CallAppKind, RevealContext, TaskbarEntry, WindowInfo, desktop_tag_color,
-    detect_call_app, group_windows, looks_like_secret, merged_taskbar_entries, next_audio_device,
-    pin_or_unpin_app, reorder_pinned_app, resolve_app_identity, should_smart_reveal, split_windows,
+    AppGroup, AudioDevice, CallAppKind, RevealContext, StableWindowOrder, TaskbarEntry, WindowInfo,
+    desktop_tag_color, detect_call_app, group_windows, is_junk_start_shortcut, looks_like_secret,
+    merged_taskbar_entries, merged_taskbar_entries_ordered, next_audio_device, pin_or_unpin_app,
+    pin_or_unpin_app_with_path, reorder_pinned_app, resolve_app_identity, should_smart_reveal,
+    split_windows,
 };
 pub use calc::{CalcResult, evaluate, evaluate_date_math, evaluate_query};
 pub use calendar::{HijriDate, SimpleDate, days_in_month, is_leap_year};

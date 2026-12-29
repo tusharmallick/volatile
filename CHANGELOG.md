@@ -2,6 +2,12 @@
 
 All notable changes to VOLATILE are documented in this file.
 
+## [0.3.1] - 2026-12-30
+
+### Fixed
+- **Stable taskbar icon ordering (no Alt-Tab swapping)**: Added `automata_core::StableWindowOrder` and `merged_taskbar_entries_ordered` so `pinned_apps` stay in fixed config order and unpinned `running_apps` stay in stable creation/first-seen order (`GetProcessTimes` + `HWND` tie-break) instead of `EnumWindows` Z-order. Separated pinned and running groups with a subtle vertical divider (`div-pinned-running`). Tightened `window_matches_pin` to remove substring `.contains()` matching and support exact AUMID / normalized full-path / basename matching; right-click pinning now persists the full executable path via `pin_or_unpin_app_with_path`.
+- **Dynamic Start Menu app discovery**: Added `automata_platform::start_apps` scanning `%APPDATA%\Microsoft\Windows\Start Menu\Programs` and `%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs` `.lnk` shortcuts plus `shell:AppsFolder` UWP/Store apps (filtering junk entries like `Uninstall`, `Readme`, `Website`, etc.), detecting the user's default HTTPS browser from `HKCU\...\UrlAssociations\https\UserChoice\ProgId`, and safely allowing trusted Start Menu `.lnk` and `shell:AppsFolder\` launches in `launch_app`. Decoupled Start's **Quick launch** row from the scrollable/searchable **All apps (N)** grid with lazy per-card icon extraction and a **Refresh** button.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added
