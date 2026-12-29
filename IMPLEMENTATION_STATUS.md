@@ -2,10 +2,6 @@
 
 Last updated: 2026-12-29
 
-## Workspace Path Note
-
-Active workspace root: `C:\Users\tusha\Downloads\Project_Automata\volatile` (sibling project `youtube_automata` under `Project_Automata` was left untouched).
-
 ## Compilation & Verification Status
 
 - Toolchain: `rustc 1.101.0` / `cargo 1.101.0` (`x86_64-pc-windows-msvc`), Windows SDK `10.0.26100.0`, VS 18 BuildTools (`14.52.37025`).
