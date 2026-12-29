@@ -828,6 +828,175 @@ pub(crate) fn compute_bar_scene(
     }
 }
 
+/// Fits a source rectangle of size `(src_w, src_h)` centered inside `bounds`
+/// while preserving aspect ratio (never stretches live DWM thumbnails).
+pub(crate) fn fit_aspect_rect(src_w: i32, src_h: i32, bounds: Rect) -> Rect {
+    if src_w <= 0 || src_h <= 0 || bounds.is_empty() {
+        return bounds;
+    }
+    let sw = src_w as f32;
+    let sh = src_h as f32;
+    let scale = (bounds.width / sw).min(bounds.height / sh);
+    let rw = (sw * scale).max(1.0);
+    let rh = (sh * scale).max(1.0);
+    Rect::new(
+        bounds.x + (bounds.width - rw) * 0.5,
+        bounds.y + (bounds.height - rh) * 0.5,
+        rw,
+        rh,
+    )
+}
+
+/// Computes the live DWM hover thumbnail preview popover scene plus the exact
+/// client-coordinate destination slot for each window's DWM thumbnail.
+pub(crate) fn compute_preview_scene(
+    cfg: &Config,
+    is_rtl: bool,
+    windows: &[WindowInfo],
+    monitor_max_w: u32,
+) -> (ViewScene, Vec<(u64, Rect)>) {
+    let shown = windows.len().clamp(1, 4);
+    let pad = 10.0_f32;
+    let gap = 10.0_f32;
+    let max_total = (monitor_max_w as f32 - 32.0).max(220.0);
+    let card_w = ((max_total - pad * 2.0 - gap * (shown as f32 - 1.0)) / shown as f32)
+        .clamp(150.0, 216.0)
+        .floor();
+    let card_h = 152.0_f32;
+    let total_w = (pad * 2.0 + shown as f32 * card_w + (shown as f32 - 1.0) * gap).ceil() as u32;
+    let total_h = (pad * 2.0 + card_h).ceil() as u32;
+    let panel = Rect::new(0.0, 0.0, total_w as f32, total_h as f32);
+
+    let mut nodes = vec![LayoutNode {
+        kind: NodeKind::PanelSurface,
+        id: "panel-surface".into(),
+        rect: panel,
+        label: "preview".into(),
+        secondary: String::new(),
+        accessible_name: "Window previews".into(),
+        accessible_value: String::new(),
+        accent: None,
+        active: false,
+        badge_count: 0,
+        indicator_count: 0,
+        truncated: false,
+        value_0_100: None,
+    }];
+    let mut slots = Vec::with_capacity(shown);
+
+    for (i, win) in windows.iter().take(shown).enumerate() {
+        let raw_card = Rect::new(pad + i as f32 * (card_w + gap), pad, card_w, card_h);
+        let card = if is_rtl {
+            raw_card.mirror_x(panel)
+        } else {
+            raw_card
+        };
+        nodes.push(LayoutNode {
+            kind: NodeKind::Card,
+            id: format!("prev:win:{}", win.hwnd),
+            rect: card,
+            label: String::new(),
+            secondary: String::new(),
+            accessible_name: win.title.clone(),
+            accessible_value: String::new(),
+            accent: None,
+            active: win.active,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
+
+        let close_w = 22.0_f32;
+        let close_rect = if is_rtl {
+            Rect::new(card.left() + 6.0, card.top() + 5.0, close_w, 20.0)
+        } else {
+            Rect::new(
+                card.right() - close_w - 6.0,
+                card.top() + 5.0,
+                close_w,
+                20.0,
+            )
+        };
+        let title_x = if is_rtl {
+            close_rect.right() + 6.0
+        } else {
+            card.left() + 8.0
+        };
+        let title_w = (card.width - close_w - 22.0).max(40.0);
+        let (title_disp, _) = crate::font::truncate_text(&win.title, title_w, 1);
+        nodes.push(LayoutNode {
+            kind: NodeKind::WeekdayHeader,
+            id: format!("prev:title:{}", win.hwnd),
+            rect: Rect::new(title_x, card.top() + 5.0, title_w, 20.0),
+            label: title_disp,
+            secondary: "left".into(),
+            accessible_name: win.title.clone(),
+            accessible_value: String::new(),
+            accent: None,
+            active: win.active,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
+        nodes.push(LayoutNode {
+            kind: NodeKind::Button,
+            id: format!("prev:close:{}", win.hwnd),
+            rect: close_rect,
+            label: "X".into(),
+            secondary: String::new(),
+            accessible_name: format!("Close {}", win.title),
+            accessible_value: String::new(),
+            accent: None,
+            active: false,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        });
+
+        let thumb_slot = Rect::new(
+            card.left() + 6.0,
+            card.top() + 30.0,
+            (card.width - 12.0).max(40.0),
+            (card.height - 38.0).max(40.0),
+        );
+        if win.minimized {
+            nodes.push(LayoutNode {
+                kind: NodeKind::WeekdayHeader,
+                id: format!("prev:min:{}", win.hwnd),
+                rect: thumb_slot,
+                label: "Minimized".into(),
+                secondary: String::new(),
+                accessible_name: "Window is minimized".into(),
+                accessible_value: String::new(),
+                accent: None,
+                active: false,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: false,
+                value_0_100: None,
+            });
+        }
+        slots.push((win.hwnd, thumb_slot));
+    }
+
+    (
+        ViewScene {
+            view_name: "preview".into(),
+            width: total_w,
+            height: total_h,
+            edge: cfg.layout.edge,
+            is_rtl,
+            bar_rect: panel,
+            nodes,
+            truncations: Vec::new(),
+        },
+        slots,
+    )
+}
+
 /// Offline / default wrapper around [`compute_panel_scene_with_ctx`].
 pub(crate) fn compute_panel_scene(
     view_name: &str,

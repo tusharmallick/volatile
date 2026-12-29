@@ -112,6 +112,17 @@ impl ThumbnailManager {
         self.thumbs.is_empty()
     }
 
+    /// Queries the live client-area source dimensions `(width, height)` for a
+    /// registered window thumbnail so callers can preserve aspect ratio.
+    pub fn source_size(&self, source_hwnd: u64) -> Option<(i32, i32)> {
+        self.thumbs.get(&source_hwnd)?.query_source_size().ok()
+    }
+
+    /// Returns `true` if `source_hwnd` currently has an active DWM thumbnail.
+    pub fn contains(&self, source_hwnd: u64) -> bool {
+        self.thumbs.contains_key(&source_hwnd)
+    }
+
     pub fn show(
         &mut self,
         dest_hwnd: u64,

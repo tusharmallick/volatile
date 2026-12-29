@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use automata_compose::{ThumbnailManager, apply_dwm_window_style};
 use automata_core::{
     AutoHideMode, Catalog, Config, DockEdge, Localizer, MonitorConfig, SettingsPage, SimpleDate,
     StableWindowOrder, TaskbarEntry, WindowInfo, catalog_filename, merged_taskbar_entries_ordered,
@@ -15,12 +16,12 @@ use automata_core::{
 use automata_motion::MotionPolicy;
 use automata_platform::{
     AppBarSpec, AppPaths, BarFrameUpdate, ClipboardStore, LocalClockSnapshot, MonitorDescriptor,
-    MultiOverlayEvent, MultiOverlayOutput, OverlayFrame, PopupUpdate, RecoveryState,
-    activate_window, active_high_contrast_palette, clamp_rect_to_monitors, close_window,
-    detect_default_browser, enumerate_installed_apps, enumerate_monitors, enumerate_windows,
-    extract_window_icon_rgba, get_master_volume, hide_native_taskbars, is_left_mouse_down,
-    launch_app, minimize_window, open_network_settings, open_safe_uri, open_sound_settings,
-    prefers_reduced_motion, query_network_status, query_process_creation_time,
+    MultiOverlayEvent, MultiOverlayOutput, OverlayFrame, PopupUpdate, PreviewUpdate, RecoveryState,
+    activate_window, active_high_contrast_palette, active_preview_hwnd, clamp_rect_to_monitors,
+    close_window, detect_default_browser, enumerate_installed_apps, enumerate_monitors,
+    enumerate_windows, extract_window_icon_rgba, get_master_volume, hide_native_taskbars,
+    is_left_mouse_down, launch_app, minimize_window, open_network_settings, open_safe_uri,
+    open_sound_settings, prefers_reduced_motion, query_network_status, query_process_creation_time,
     query_process_exe_path_for_hwnd, query_tablet_posture, read_clipboard_text,
     restore_native_taskbars, run_multi_layered_overlay, set_master_mute, set_master_volume,
     system_uses_light_theme, windows_accent_color, write_clipboard_text,
@@ -33,7 +34,7 @@ use crate::canvas::{Canvas, render_scene, render_scene_ex};
 use crate::cli::RenderArgs;
 use crate::layout::{
     BarDynamic, NodeKind, PanelContext, ViewScene, compute_bar_scene, compute_panel_scene,
-    compute_panel_scene_with_ctx,
+    compute_panel_scene_with_ctx, compute_preview_scene, fit_aspect_rect,
 };
 use crate::panels::{
     ActivePanel, ActiveTimer, AppContextTarget, StartAppItem, TodoItem, apply_setting_interaction,
@@ -183,6 +184,10 @@ pub(crate) fn run_offline_render(args: &RenderArgs) -> Result<(), String> {
         };
         let sc = compute_panel_scene_with_ctx(&args.view, 240, 196, &cfg, &loc, is_rtl, &ctx);
         (240, 196, sc)
+    } else if args.view == "preview" {
+        let wins = sample_render_windows();
+        let (sc, _) = compute_preview_scene(&cfg, is_rtl, &wins, 1280);
+        (sc.width, sc.height, sc)
     } else {
         let sc = compute_panel_scene(&args.view, 920, 560, &cfg, &loc, is_rtl);
         (920, 560, sc)
@@ -243,6 +248,15 @@ struct AppDragState {
     insert_rect: Option<Rect>,
 }
 
+#[derive(Debug, Clone)]
+struct PreviewTarget {
+    monitor_id: String,
+    entry_id: String,
+    anchor_x: i32,
+    anchor_y: i32,
+    windows: Vec<WindowInfo>,
+}
+
 struct LiveShell {
     paths: AppPaths,
     cfg: Config,
@@ -267,6 +281,14 @@ struct LiveShell {
     popup_monitor_id: String,
     popup_scene: Option<ViewScene>,
     context_target: Option<AppContextTarget>,
+    thumbnails: ThumbnailManager,
+    pending_preview: Option<(String, String, i32, i32)>,
+    preview_target: Option<PreviewTarget>,
+    preview_scene: Option<ViewScene>,
+    preview_slots: Vec<(u64, Rect)>,
+    preview_hover_id: Option<String>,
+    pointer_on_preview: bool,
+    preview_styled_dark: Option<bool>,
     start_query: String,
     todos: Vec<TodoItem>,
     clip: ClipboardStore,
@@ -1217,6 +1239,131 @@ impl LiveShell {
         self.bars.iter().any(|b| b.auto_hide.is_animating())
     }
 
+    fn hide_preview(&mut self, out: &mut MultiOverlayOutput) {
+        self.thumbnails.clear();
+        self.preview_target = None;
+        self.preview_scene = None;
+        self.preview_slots.clear();
+        self.preview_hover_id = None;
+        self.pointer_on_preview = false;
+        self.pending_preview = None;
+        out.preview = Some(PreviewUpdate::Hide);
+        out.preview_show_timer_ms = Some(None);
+        out.preview_hide_timer_ms = Some(None);
+    }
+
+    fn show_or_refresh_preview(&mut self, out: &mut MultiOverlayOutput) {
+        let Some(ref tgt) = self.preview_target else {
+            self.hide_preview(out);
+            return;
+        };
+        if tgt.windows.is_empty() {
+            self.hide_preview(out);
+            return;
+        }
+        let mon_opt = self
+            .bars
+            .iter()
+            .find(|b| b.monitor.id == tgt.monitor_id)
+            .map(|b| b.monitor.clone());
+        let Some(mon_desc) = mon_opt else {
+            self.hide_preview(out);
+            return;
+        };
+        let (bx, by, bw, bh) = bar_window_rect_for(&self.cfg, &mon_desc, &self.monitors, 1.0);
+        let ml = mon_desc.bounds.left() as i32;
+        let mt = mon_desc.bounds.top() as i32;
+        let mw = mon_desc.bounds.width.max(320.0) as u32;
+        let mh = mon_desc.bounds.height.max(240.0) as u32;
+        let edge = effective_bar_edge(&self.cfg, &mon_desc);
+
+        let (scene, slots) = compute_preview_scene(&self.cfg, self.is_rtl(), &tgt.windows, mw);
+        let pw = scene.width;
+        let ph = scene.height;
+        let (ax, ay) = match edge {
+            DockEdge::Bottom => (tgt.anchor_x - (pw as i32) / 2, by - ph as i32 + 4),
+            DockEdge::Top => (tgt.anchor_x - (pw as i32) / 2, by + bh as i32 - 4),
+            DockEdge::Left => (bx + bw as i32 - 4, tgt.anchor_y - (ph as i32) / 2),
+            DockEdge::Right => (bx - pw as i32 + 4, tgt.anchor_y - (ph as i32) / 2),
+        };
+        let px = ax.clamp(ml + 8, (ml + mw as i32 - pw as i32 - 8).max(ml + 8));
+        let py = ay.clamp(mt + 8, (mt + mh as i32 - ph as i32 - 8).max(mt + 8));
+
+        let mut fx = self.animator.snapshot();
+        if let Some(ref hid) = self.preview_hover_id {
+            fx.hover_id = Some(hid.clone());
+            fx.hover_amount = 1.0;
+        }
+        let mut canvas = render_scene_ex(
+            &scene,
+            &self.cfg,
+            &self.palette,
+            false,
+            Some(&fx),
+            1.0,
+            None,
+        );
+        // Non-layered WM_PAINT BitBlt needs opaque backing pixels (no transparent black corners).
+        let bg = if self.palette.mode == ThemeMode::Light {
+            self.palette.surface_elevated
+        } else {
+            self.palette.surface
+        };
+        for px4 in canvas.rgba.as_chunks_mut::<4>().0 {
+            let src = Color::rgba(px4[0], px4[1], px4[2], px4[3]).over(bg);
+            px4[0] = src.r;
+            px4[1] = src.g;
+            px4[2] = src.b;
+            px4[3] = 255;
+        }
+
+        // Bind live DWM thumbnails directly to the non-layered preview HWND.
+        if let Some(prev_hwnd) = active_preview_hwnd() {
+            let is_dark = self.palette.mode != ThemeMode::Light;
+            if self.preview_styled_dark != Some(is_dark) {
+                let _ =
+                    apply_dwm_window_style(prev_hwnd, self.cfg.appearance.backdrop, is_dark, true);
+                self.preview_styled_dark = Some(is_dark);
+            }
+            let keep: Vec<u64> = slots.iter().map(|(h, _)| *h).collect();
+            for win in tgt.windows.iter().take(4) {
+                if win.minimized {
+                    self.thumbnails.remove(win.hwnd);
+                    continue;
+                }
+                if let Some((_, slot_rect)) = slots.iter().find(|(h, _)| *h == win.hwnd) {
+                    let _ = self.thumbnails.show(prev_hwnd, win.hwnd, *slot_rect, 255);
+                    if let Some((sw, sh)) = self.thumbnails.source_size(win.hwnd) {
+                        let fitted = fit_aspect_rect(sw, sh, *slot_rect);
+                        let _ = self.thumbnails.show(prev_hwnd, win.hwnd, fitted, 255);
+                    }
+                }
+            }
+            // Drop any stale thumbnails belonging to closed/removed windows.
+            let stale: Vec<u64> = self
+                .preview_slots
+                .iter()
+                .map(|(h, _)| *h)
+                .filter(|h| !keep.contains(h))
+                .collect();
+            for h in stale {
+                self.thumbnails.remove(h);
+            }
+        }
+
+        self.preview_scene = Some(scene);
+        self.preview_slots = slots;
+        out.preview = Some(PreviewUpdate::Show {
+            frame: OverlayFrame {
+                x: px,
+                y: py,
+                width: pw,
+                height: ph,
+                rgba: canvas.rgba,
+            },
+        });
+    }
+
     fn handle_event(&mut self, ev: MultiOverlayEvent) -> MultiOverlayOutput {
         let mut out = MultiOverlayOutput::default();
         let mut dirty_bars: Vec<String> = Vec::new();
@@ -1262,9 +1409,45 @@ impl LiveShell {
                         }
                     }
                 } else if let Some(bar) = self.bars.iter().find(|b| b.monitor.id == monitor_id) {
-                    let next = bar.scene.hit_test(x as f32, y as f32).map(|n| n.id.clone());
-                    if self.animator.set_hover(next, false) {
+                    let hit = bar.scene.hit_test(x as f32, y as f32);
+                    let next = hit.map(|n| n.id.clone());
+                    if self.animator.set_hover(next.clone(), false) {
                         mark_bar(&mut dirty_bars, &monitor_id);
+                    }
+                    // Arm hover thumbnail preview only for running app buttons when no popup is open.
+                    if self.active_panel.is_none()
+                        && let Some(node) = hit
+                        && let Some(eid) = node.id.strip_prefix("app:")
+                        && let Some(entry) = bar.merged_entries.iter().find(|e| e.id == eid)
+                        && !entry.windows.is_empty()
+                    {
+                        let bar_pos =
+                            bar_window_rect_for(&self.cfg, &bar.monitor, &self.monitors, 1.0);
+                        let c = node.rect.center();
+                        let ax = bar_pos.0 + c.x.round() as i32;
+                        let ay = bar_pos.1 + c.y.round() as i32;
+                        let same_pending = self
+                            .pending_preview
+                            .as_ref()
+                            .is_some_and(|(m, e, _, _)| m == &monitor_id && e == eid);
+                        let same_open = self
+                            .preview_target
+                            .as_ref()
+                            .is_some_and(|t| t.monitor_id == monitor_id && t.entry_id == eid);
+                        if same_open {
+                            out.preview_hide_timer_ms = Some(None);
+                        } else if !same_pending {
+                            self.pending_preview =
+                                Some((monitor_id.clone(), eid.to_string(), ax, ay));
+                            out.preview_show_timer_ms = Some(Some(280));
+                            out.preview_hide_timer_ms = Some(None);
+                        }
+                    } else {
+                        self.pending_preview = None;
+                        out.preview_show_timer_ms = Some(None);
+                        if self.preview_target.is_some() && !self.pointer_on_preview {
+                            out.preview_hide_timer_ms = Some(Some(220));
+                        }
                     }
                 }
                 if let Some(u) = self.evaluate_bar_autohide(&monitor_id, false) {
@@ -1278,8 +1461,92 @@ impl LiveShell {
                 if self.drag_state.is_none() && self.animator.set_hover(None, false) {
                     mark_bar(&mut dirty_bars, &monitor_id);
                 }
+                self.pending_preview = None;
+                out.preview_show_timer_ms = Some(None);
+                if self.preview_target.is_some() && !self.pointer_on_preview {
+                    out.preview_hide_timer_ms = Some(Some(220));
+                }
                 if let Some(u) = self.evaluate_bar_autohide(&monitor_id, false) {
                     Self::merge_bar_update(&mut out.bars, u);
+                }
+            }
+            MultiOverlayEvent::PreviewShowTimer => {
+                if self.active_panel.is_none()
+                    && self.drag_state.is_none()
+                    && let Some((mon_id, entry_id, ax, ay)) = self.pending_preview.take()
+                    && let Some(entry) = self
+                        .bars
+                        .iter()
+                        .find(|b| b.monitor.id == mon_id)
+                        .and_then(|b| b.merged_entries.iter().find(|e| e.id == entry_id))
+                        .cloned()
+                    && !entry.windows.is_empty()
+                {
+                    self.preview_target = Some(PreviewTarget {
+                        monitor_id: mon_id,
+                        entry_id,
+                        anchor_x: ax,
+                        anchor_y: ay,
+                        windows: entry.windows,
+                    });
+                    self.show_or_refresh_preview(&mut out);
+                }
+            }
+            MultiOverlayEvent::PreviewHideTimer => {
+                if !self.pointer_on_preview {
+                    self.hide_preview(&mut out);
+                }
+            }
+            MultiOverlayEvent::PreviewMouseMove { x, y } => {
+                self.pointer_on_preview = true;
+                out.preview_hide_timer_ms = Some(None);
+                let next_hover = self
+                    .preview_scene
+                    .as_ref()
+                    .and_then(|sc| sc.hit_test(x as f32, y as f32))
+                    .map(|n| n.id.clone());
+                if next_hover != self.preview_hover_id {
+                    self.preview_hover_id = next_hover;
+                    self.show_or_refresh_preview(&mut out);
+                }
+            }
+            MultiOverlayEvent::PreviewMouseLeave => {
+                self.pointer_on_preview = false;
+                if self.preview_hover_id.take().is_some() {
+                    self.show_or_refresh_preview(&mut out);
+                }
+                out.preview_hide_timer_ms = Some(Some(220));
+            }
+            MultiOverlayEvent::PreviewLeftClick { x, y } => {
+                let hit_id = self
+                    .preview_scene
+                    .as_ref()
+                    .and_then(|sc| sc.hit_test(x as f32, y as f32))
+                    .map(|n| n.id.clone());
+                if let Some(id) = hit_id {
+                    if let Some(hwnd_str) = id.strip_prefix("prev:close:") {
+                        if let Ok(hwnd) = hwnd_str.parse::<u64>() {
+                            close_window(hwnd);
+                            self.thumbnails.remove(hwnd);
+                            if let Some(ref mut tgt) = self.preview_target {
+                                tgt.windows.retain(|w| w.hwnd != hwnd);
+                            }
+                            if self
+                                .preview_target
+                                .as_ref()
+                                .is_none_or(|t| t.windows.is_empty())
+                            {
+                                self.hide_preview(&mut out);
+                            } else {
+                                self.show_or_refresh_preview(&mut out);
+                            }
+                        }
+                    } else if let Some(hwnd_str) = id.strip_prefix("prev:win:") {
+                        if let Ok(hwnd) = hwnd_str.parse::<u64>() {
+                            activate_window(hwnd);
+                        }
+                        self.hide_preview(&mut out);
+                    }
                 }
             }
             MultiOverlayEvent::EdgeHover { monitor_id, touch } => {
@@ -1319,6 +1586,9 @@ impl LiveShell {
                 mark_bar(&mut dirty_bars, &monitor_id);
             }
             MultiOverlayEvent::LeftDown { monitor_id, x, y } => {
+                if self.preview_target.is_some() || self.pending_preview.is_some() {
+                    self.hide_preview(&mut out);
+                }
                 let hit = self
                     .bars
                     .iter()
@@ -1395,6 +1665,9 @@ impl LiveShell {
                 }
             }
             MultiOverlayEvent::RightClick { monitor_id, x, y } => {
+                if self.preview_target.is_some() || self.pending_preview.is_some() {
+                    self.hide_preview(&mut out);
+                }
                 let hit = self
                     .bars
                     .iter()
@@ -1767,7 +2040,9 @@ impl LiveShell {
             }
             MultiOverlayEvent::KeyDown { vk } => match vk {
                 0x1B => {
-                    if self.active_panel.is_some() {
+                    if self.preview_target.is_some() || self.pending_preview.is_some() {
+                        self.hide_preview(&mut out);
+                    } else if self.active_panel.is_some() {
                         self.active_panel = None;
                         self.context_target = None;
                         self.animator.set_panel_open(false);
@@ -1864,6 +2139,22 @@ impl LiveShell {
                 self.all_windows = enumerate_windows();
                 self.window_order.sync(&self.all_windows);
                 self.sync_entries_and_icons();
+                if let Some(ref mut tgt) = self.preview_target {
+                    let live_opt = self
+                        .bars
+                        .iter()
+                        .find(|b| b.monitor.id == tgt.monitor_id)
+                        .and_then(|b| b.merged_entries.iter().find(|e| e.id == tgt.entry_id))
+                        .map(|e| e.windows.clone());
+                    if let Some(live_wins) = live_opt
+                        && !live_wins.is_empty()
+                    {
+                        tgt.windows = live_wins;
+                        self.show_or_refresh_preview(&mut out);
+                    } else {
+                        self.hide_preview(&mut out);
+                    }
+                }
                 let ids: Vec<String> = self.bars.iter().map(|b| b.monitor.id.clone()).collect();
                 for id in ids {
                     if let Some(u) = self.evaluate_bar_autohide(&id, false) {
@@ -1888,6 +2179,10 @@ impl LiveShell {
                 let removed = self.sync_monitors();
                 out.remove_bars.extend(removed);
                 self.sync_entries_and_icons();
+                if self.preview_target.is_some() {
+                    self.thumbnails.recreate_all();
+                    self.show_or_refresh_preview(&mut out);
+                }
                 include_appbar = self.replace_explorer;
                 for b in &self.bars {
                     mark_bar(&mut dirty_bars, &b.monitor.id);
@@ -2031,6 +2326,14 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
         popup_monitor_id: String::new(),
         popup_scene: None,
         context_target: None,
+        thumbnails: ThumbnailManager::new(),
+        pending_preview: None,
+        preview_target: None,
+        preview_scene: None,
+        preview_slots: Vec::new(),
+        preview_hover_id: None,
+        pointer_on_preview: false,
+        preview_styled_dark: None,
         start_query: String::new(),
         todos,
         clip,

@@ -621,4 +621,49 @@ mod tests {
         assert!(menu.nodes.iter().any(|n| n.id == "ctx:pin"));
         assert!(menu.nodes.iter().any(|n| n.id == "ctx:close"));
     }
+
+    #[test]
+    fn preview_scene_preserves_aspect_ratio_and_exposes_close_buttons() {
+        let cfg = Config::default();
+        let wins = [
+            automata_core::WindowInfo {
+                hwnd: 11,
+                app_id: "path:c:\\a.exe".into(),
+                title: "First Window".into(),
+                exe_name: "a.exe".into(),
+                monitor_id: "DISPLAY1".into(),
+                desktop_index: 0,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                active: true,
+                flashing: false,
+            },
+            automata_core::WindowInfo {
+                hwnd: 22,
+                app_id: "path:c:\\a.exe".into(),
+                title: "Second Window".into(),
+                exe_name: "a.exe".into(),
+                monitor_id: "DISPLAY1".into(),
+                desktop_index: 0,
+                minimized: true,
+                maximized: false,
+                fullscreen: false,
+                active: false,
+                flashing: false,
+            },
+        ];
+        let (sc, slots) = layout::compute_preview_scene(&cfg, false, &wins, 1280);
+        assert_eq!(slots.len(), 2);
+        assert!(sc.nodes.iter().any(|n| n.id == "prev:win:11"));
+        assert!(sc.nodes.iter().any(|n| n.id == "prev:close:11"));
+        assert!(sc.nodes.iter().any(|n| n.id == "prev:win:22"));
+        assert!(sc.nodes.iter().any(|n| n.id == "prev:close:22"));
+        assert!(sc.nodes.iter().any(|n| n.id == "prev:min:22"));
+
+        let container = Rect::new(10.0, 10.0, 200.0, 100.0);
+        let wide = layout::fit_aspect_rect(1920, 1080, container);
+        assert!(wide.width <= 200.5 && wide.height <= 100.5);
+        assert!((wide.width / wide.height - (16.0 / 9.0)).abs() < 0.05);
+    }
 }

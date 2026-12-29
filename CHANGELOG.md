@@ -2,6 +2,16 @@
 
 All notable changes to VOLATILE are documented in this file.
 
+## [0.5.0] - 2026-12-30
+
+### Added
+- **Task D — Live DWM window hover thumbnail previews**:
+  - Added dedicated **non-layered** `preview_hwnd` (`WS_POPUP` without `WS_EX_LAYERED`, painted via `WM_PAINT` + `BitBlt`, `TrackMouseEvent(TME_LEAVE)`) and one-shot `TIMER_PREVIEW_SHOW` (`280 ms`) / `TIMER_PREVIEW_HIDE` (`220 ms`) timers in `automata-platform::overlay` (`PreviewUpdate`, `active_preview_hwnd`).
+  - Added `ThumbnailManager::source_size` and `contains` in `automata-compose::thumbnails`.
+  - Added `fit_aspect_rect`, `compute_preview_scene`, and `--render preview` in `automata-shell::layout` / `state` (up to 4 cards side-by-side, truncated window titles, `X` close buttons, `Minimized` label, click-to-activate, monitor clamping).
+  - Wired `ThumbnailManager` + `apply_dwm_window_style` into `LiveShell`: registers live DWM thumbnails strictly while the preview popover is visible, clears every thumbnail immediately on hide/click/close/Esc, refreshes live on `WindowsChanged`, and calls `recreate_all()` on `DisplayChanged` / device loss.
+  - Added unit test `preview_scene_preserves_aspect_ratio_and_exposes_close_buttons` (47 total passing tests).
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

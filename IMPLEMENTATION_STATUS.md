@@ -16,10 +16,11 @@ Last updated: 2026-12-30
 - Toolchain: `rustc 1.101.0` / `cargo 1.101.0` (`x86_64-pc-windows-msvc`), Windows SDK `10.0.26100.0`, VS 18 BuildTools (`14.52.37025`).
 - `cargo fmt --all -- --check`: **clean**.
 - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **clean (0 warnings)**.
-- `cargo test --offline --workspace`: **46 passed, 0 failed** (`automata-motion` 9, `automata-shapes` 6, `automata-core` 9, `automata-platform` 5, `automata-compose` 4, `automata-shell` 13).
-- `cargo build --offline -p automata-shell --profile fast`: **OK** (`2,760,704` bytes / ~2.63 MB, static MSVC CRT, zero `vcruntime140.dll` import).
+- `cargo test --offline --workspace`: **47 passed, 0 failed** (`automata-motion` 9, `automata-shapes` 6, `automata-core` 9, `automata-platform` 5, `automata-compose` 4, `automata-shell` 14).
+- `cargo build --offline -p automata-shell --profile fast`: **OK** (verified in clean scratch `--target-dir`, `2,820,608` bytes / ~2.69 MB; in-place overwrite of `target\fast\volatile.exe` returned OS error 5 while a prior `volatile.exe` instance was running).
 - ARM64 target (`aarch64-pc-windows-msvc`): CI run `#9` passed build & strict `clippy -D warnings` (~3m 23s); updated commit awaits next GitHub Actions run. **ARM64 compilation does not prove ARM64 runtime compatibility** — ARM64 runtime tests remain unrun.
-- Offline visual renders verified by inspection: `out.png`, `out-light.png`, `out-ar.png`, `start.png` (decoupled Quick Launch + All Apps), `app-context.png` (right-click context menu), `widgets.png`, `clock.png`.
+- Offline visual renders verified by inspection: `out.png`, `out-light.png`, `out-ar.png`, `start.png` (decoupled Quick Launch + All Apps), `app-context.png` (right-click context menu), `preview.png` (hover thumbnail preview popover), `widgets.png`, `clock.png`.
+- Automated live `--try` smoke launch check: `ALIVE_AFTER_3S=True` with empty `stderr` (creates hidden timer host, non-layered `preview_hwnd`, popup window, per-monitor bar window(s), `WinEventWatcher`, Start Menu scanner, and initial frame). Interactive desktop tests (physical hover thumbnails, multi-monitor unplug, Explorer restart, maximized AppBar, drag reorder) still require manual verification on Windows 11.
 
 ## Priority Status Matrix
 
@@ -34,7 +35,7 @@ Last updated: 2026-12-30
 | P0.F Real right-click app context menu (`New window`, `Pin`/`Unpin` w/ full path, multi-window switcher rows, `Minimize`/`Restore`, `Refresh icon`, `Close`/`Close all`) | Implemented | Layout unit-tested + `--render app-context` inspected | **Not yet manually verified on Windows** |
 | P0.G Start Menu dynamic app index (`.lnk` Start Menu folders + `shell:AppsFolder` UWP apps + default browser detection + junk filter + scrollable/searchable grid) | Implemented | Unit-tested (`start_search_decouples_favorites_and_filters_junk_shortcuts`) + `--render start` inspected | Live `.lnk` / UWP launch verification pending |
 | P0.H Explorer coexistence (`--try`), `--restore`, persistent `RecoveryState` before hide, `ExplorerRestarted` recovery | Implemented | Unit-tested (`recovery_state_detects_rapid_crashes`) | Live `taskkill /F`, Explorer restart, and maximized-window `AppBar` check pending |
-| P0.I Live DWM window hover thumbnail previews | Not wired | `automata-compose` DWM RAII manager unit-tested | **Next recommended task** (hover popover + live DWM thumbnails + close button + device-loss handling) |
+| P0.I Live DWM window hover thumbnail previews (`preview_hwnd` non-layered `WS_POPUP` + `WM_PAINT` `BitBlt`, `ThumbnailManager` RAII handles, aspect-ratio `fit_aspect_rect`, up to 4 cards, window titles, close buttons, click-to-activate, monitor clamping, `clear()` on hide, `recreate_all()` on `DisplayChanged` / device loss) | Implemented | Unit-tested (`preview_scene_preserves_aspect_ratio_and_exposes_close_buttons`) + `--render preview` inspected + 3s `--try` live startup smoke passed | Live visual DWM thumbnail hover test on Windows 11 desktop pending manual check |
 | P1 Multitasking (combine modes, Jump Lists, Task View, virtual desktop indicators, scroll-to-switch, drag across monitors) | Partially implemented | `CombineMode` grouping & `WhenFull` unit-tested | Live Jump Lists & desktop switching pending |
 | P2 Visual engine (glass SDF renderer, 9-grid shadow cache, GDI/Uniscribe RTL text mask cache, High Contrast, spring animator) | Partially implemented | Offline renders & animator unit-tested | Direct2D/Composition hardware swapchain path not yet driving live overlay |
 | P2/P3 Settings UI & Audio | Partially implemented | 15 editable pages persist `config.toml` | Simplified 11-page settings, inline hex/text inputs, and `PKEY_Device_FriendlyName` audio labels pending |

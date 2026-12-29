@@ -43,8 +43,8 @@ pub use http::{HttpError, https_get};
 pub use ocr::{OcrError, is_ocr_available, recognize_bgra8};
 pub use overlay::{
     AppBarSpec, BarFrameUpdate, MultiOverlayEvent, MultiOverlayOutput, OverlayEvent, OverlayFrame,
-    OverlayOutput, PopupUpdate, active_overlay_hwnd, run_layered_overlay,
-    run_layered_overlay_with_appbar, run_multi_layered_overlay,
+    OverlayOutput, PopupUpdate, PreviewUpdate, active_overlay_hwnd, active_preview_hwnd,
+    run_layered_overlay, run_layered_overlay_with_appbar, run_multi_layered_overlay,
 };
 pub use paths::AppPaths;
 pub use recovery::{

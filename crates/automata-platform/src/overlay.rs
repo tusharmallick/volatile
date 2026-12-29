@@ -12,9 +12,9 @@ use std::cell::RefCell;
 use automata_shapes::{Color, Edge, Rect};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
+    GetDC, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
     ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
@@ -45,6 +45,8 @@ const TIMER_ANIM: usize = 2;
 const TIMER_WINEVENT_DEBOUNCE: usize = 3;
 const TIMER_BAR_REVEAL: usize = 10;
 const TIMER_BAR_HIDE: usize = 11;
+const TIMER_PREVIEW_SHOW: usize = 20;
+const TIMER_PREVIEW_HIDE: usize = 21;
 
 /// Optional AppBar reservation rectangle passed to the overlay host.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,6 +74,16 @@ pub enum PopupUpdate {
     Show { frame: OverlayFrame, focus: bool },
 }
 
+/// Update instruction for the dedicated **non-layered** live DWM thumbnail
+/// preview window (`WS_POPUP` without `WS_EX_LAYERED` so DWM renders live
+/// thumbnails directly onto its surface).
+#[derive(Debug, Clone)]
+pub enum PreviewUpdate {
+    Keep,
+    Hide,
+    Show { frame: OverlayFrame },
+}
+
 /// Per-monitor bar window creation or incremental update.
 #[derive(Debug, Clone)]
 pub struct BarFrameUpdate {
@@ -95,6 +107,11 @@ pub enum OverlayEvent {
     PopupLeftClick { x: i32, y: i32 },
     PopupRightClick { x: i32, y: i32 },
     PopupWheel { delta: i32 },
+    PreviewMouseMove { x: i32, y: i32 },
+    PreviewMouseLeave,
+    PreviewLeftClick { x: i32, y: i32 },
+    PreviewShowTimer,
+    PreviewHideTimer,
     KeyDown { vk: u32 },
     CharInput { ch: char },
     ClockTick,
@@ -134,6 +151,11 @@ pub enum MultiOverlayEvent {
     PopupLeftClick { x: i32, y: i32 },
     PopupRightClick { x: i32, y: i32 },
     PopupWheel { delta: i32 },
+    PreviewMouseMove { x: i32, y: i32 },
+    PreviewMouseLeave,
+    PreviewLeftClick { x: i32, y: i32 },
+    PreviewShowTimer,
+    PreviewHideTimer,
     KeyDown { vk: u32 },
     CharInput { ch: char },
     ClockTick,
@@ -152,6 +174,9 @@ pub struct MultiOverlayOutput {
     pub bars: Vec<BarFrameUpdate>,
     pub remove_bars: Vec<String>,
     pub popup: Option<PopupUpdate>,
+    pub preview: Option<PreviewUpdate>,
+    pub preview_show_timer_ms: Option<Option<u32>>,
+    pub preview_hide_timer_ms: Option<Option<u32>>,
     /// `Some(Some(monitor_id))` calls `SetCapture`; `Some(None)` releases capture.
     pub capture_bar: Option<Option<String>>,
     /// Keeps the 16ms animation timer running only when `true`.
@@ -177,6 +202,10 @@ struct ActiveMulti {
     hinst: HINSTANCE,
     host_hwnd: HWND,
     popup_hwnd: HWND,
+    preview_hwnd: HWND,
+    preview_frame: Option<OverlayFrame>,
+    preview_tracking_leave: bool,
+    preview_visible: bool,
     bars: Vec<BarSlot>,
     anim_timer_on: bool,
     popup_visible: bool,
@@ -328,6 +357,24 @@ pub fn run_multi_layered_overlay(
         )
         .map_err(|e| format!("CreateWindowExW(popup) failed: {e}"))?;
 
+        // Non-layered preview window so DwmRegisterThumbnail composites live
+        // GPU window previews cleanly on top of our GDI background.
+        let preview_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_name,
+            w!("VOLATILE Preview"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW(preview) failed: {e}"))?;
+
         let mut bars = Vec::with_capacity(initial_bars.len());
         for upd in initial_bars {
             if let Ok(slot) = create_bar_slot(hinst, appbar_cb_msg, &upd) {
@@ -335,6 +382,7 @@ pub fn run_multi_layered_overlay(
             }
         }
         if bars.is_empty() {
+            let _ = DestroyWindow(preview_hwnd);
             let _ = DestroyWindow(popup_hwnd);
             let _ = DestroyWindow(host_hwnd);
             return Err("No monitor overlay windows could be created".to_string());
@@ -352,6 +400,10 @@ pub fn run_multi_layered_overlay(
                 hinst,
                 host_hwnd,
                 popup_hwnd,
+                preview_hwnd,
+                preview_frame: None,
+                preview_tracking_leave: false,
+                preview_visible: false,
                 bars,
                 anim_timer_on: false,
                 popup_visible: false,
@@ -382,12 +434,15 @@ pub fn run_multi_layered_overlay(
         let _ = KillTimer(Some(host_hwnd), TIMER_CLOCK);
         let _ = KillTimer(Some(host_hwnd), TIMER_ANIM);
         let _ = KillTimer(Some(host_hwnd), TIMER_WINEVENT_DEBOUNCE);
+        let _ = KillTimer(Some(host_hwnd), TIMER_PREVIEW_SHOW);
+        let _ = KillTimer(Some(host_hwnd), TIMER_PREVIEW_HIDE);
 
         ACTIVE_MULTI.with(|slot| {
             if let Some(mut active) = slot.borrow_mut().take() {
                 for mut b in active.bars.drain(..) {
                     destroy_bar_slot(&mut b);
                 }
+                let _ = DestroyWindow(active.preview_hwnd);
                 let _ = DestroyWindow(active.popup_hwnd);
                 let _ = DestroyWindow(active.host_hwnd);
             }
@@ -606,6 +661,8 @@ fn dispatch_synthetic_event(ev: MultiOverlayEvent) {
             active.hinst,
             active.host_hwnd,
             active.popup_hwnd,
+            active.preview_hwnd,
+            active.preview_visible,
             active.anim_timer_on,
             active.popup_visible,
             active.appbar_cb_msg,
@@ -617,6 +674,8 @@ fn dispatch_synthetic_event(ev: MultiOverlayEvent) {
         hinst,
         host_hwnd,
         popup_hwnd,
+        preview_hwnd,
+        mut preview_visible,
         mut anim_timer_on,
         mut popup_visible,
         appbar_cb_msg,
@@ -628,11 +687,20 @@ fn dispatch_synthetic_event(ev: MultiOverlayEvent) {
     };
 
     let out = handler(ev.clone());
+    let mut new_preview_frame = None;
+    let should_store_preview = matches!(out.preview, Some(PreviewUpdate::Show { .. }));
+    if let Some(PreviewUpdate::Show { ref frame }) = out.preview {
+        new_preview_frame = Some(frame.clone());
+    }
+    let clear_preview_frame = matches!(out.preview, Some(PreviewUpdate::Hide));
+
     unsafe {
         apply_multi_output(
             hinst,
             host_hwnd,
             popup_hwnd,
+            preview_hwnd,
+            &mut preview_visible,
             appbar_cb_msg,
             &mut bars,
             &mut anim_timer_on,
@@ -646,7 +714,16 @@ fn dispatch_synthetic_event(ev: MultiOverlayEvent) {
         if let Ok(mut guard) = slot.try_borrow_mut()
             && let Some(active) = guard.as_mut()
         {
+            if should_store_preview {
+                active.preview_frame = new_preview_frame;
+                unsafe {
+                    let _ = InvalidateRect(Some(preview_hwnd), None, false);
+                }
+            } else if clear_preview_frame {
+                active.preview_frame = None;
+            }
             active.bars = bars;
+            active.preview_visible = preview_visible;
             active.anim_timer_on = anim_timer_on;
             active.popup_visible = popup_visible;
             active.handler = Some(handler);
@@ -659,6 +736,8 @@ unsafe fn apply_multi_output(
     hinst: HINSTANCE,
     host_hwnd: HWND,
     popup_hwnd: HWND,
+    preview_hwnd: HWND,
+    preview_visible: &mut bool,
     appbar_cb_msg: u32,
     bars: &mut Vec<BarSlot>,
     anim_timer_on: &mut bool,
@@ -737,6 +816,62 @@ unsafe fn apply_multi_output(
                     }
                 }
                 *popup_visible = true;
+            }
+        }
+    }
+
+    if let Some(prev_upd) = out.preview {
+        match prev_upd {
+            PreviewUpdate::Keep => {}
+            PreviewUpdate::Hide => {
+                if *preview_visible {
+                    unsafe {
+                        let _ = ShowWindow(preview_hwnd, SW_HIDE);
+                    }
+                    *preview_visible = false;
+                }
+            }
+            PreviewUpdate::Show { frame } => {
+                unsafe {
+                    let _ = SetWindowPos(
+                        preview_hwnd,
+                        Some(HWND_TOPMOST),
+                        frame.x,
+                        frame.y,
+                        frame.width as i32,
+                        frame.height as i32,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    if !*preview_visible {
+                        let _ = ShowWindow(preview_hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+                *preview_visible = true;
+            }
+        }
+    }
+
+    if let Some(pst) = out.preview_show_timer_ms {
+        unsafe {
+            match pst {
+                None => {
+                    let _ = KillTimer(Some(host_hwnd), TIMER_PREVIEW_SHOW);
+                }
+                Some(ms) => {
+                    let _ = SetTimer(Some(host_hwnd), TIMER_PREVIEW_SHOW, ms.max(40), None);
+                }
+            }
+        }
+    }
+    if let Some(pht) = out.preview_hide_timer_ms {
+        unsafe {
+            match pht {
+                None => {
+                    let _ = KillTimer(Some(host_hwnd), TIMER_PREVIEW_HIDE);
+                }
+                Some(ms) => {
+                    let _ = SetTimer(Some(host_hwnd), TIMER_PREVIEW_HIDE, ms.max(40), None);
+                }
             }
         }
     }
@@ -875,6 +1010,7 @@ unsafe fn arm_mouse_leave(hwnd: HWND) {
 enum WindowRole {
     Host,
     Popup,
+    Preview,
     Bar(String),
     Edge(String),
 }
@@ -896,6 +1032,16 @@ unsafe extern "system" fn overlay_wndproc(
             Some(WindowRole::Host)
         } else if active.popup_hwnd == hwnd {
             Some(WindowRole::Popup)
+        } else if active.preview_hwnd == hwnd {
+            if msg == WM_MOUSEMOVE && !active.preview_tracking_leave {
+                unsafe {
+                    arm_mouse_leave(hwnd);
+                }
+                active.preview_tracking_leave = true;
+            } else if msg == WM_MOUSELEAVE_MSG {
+                active.preview_tracking_leave = false;
+            }
+            Some(WindowRole::Preview)
         } else if let Some(b) = active.bars.iter_mut().find(|b| b.hwnd == hwnd) {
             if msg == WM_MOUSEMOVE && !b.tracking_leave {
                 unsafe {
@@ -1009,6 +1155,27 @@ unsafe extern "system" fn overlay_wndproc(
                 WM_CLOSE => Some(MultiOverlayEvent::CloseRequested),
                 _ => None,
             },
+            WindowRole::Preview => match msg {
+                WM_PAINT => {
+                    unsafe {
+                        paint_preview_window(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                WM_MOUSEMOVE => {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    Some(MultiOverlayEvent::PreviewMouseMove { x, y })
+                }
+                WM_MOUSELEAVE_MSG => Some(MultiOverlayEvent::PreviewMouseLeave),
+                WM_LBUTTONDOWN => {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    Some(MultiOverlayEvent::PreviewLeftClick { x, y })
+                }
+                WM_CLOSE => Some(MultiOverlayEvent::CloseRequested),
+                _ => None,
+            },
             WindowRole::Popup => match msg {
                 WM_MOUSEMOVE => {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -1048,6 +1215,18 @@ unsafe extern "system" fn overlay_wndproc(
                         }
                         Some(MultiOverlayEvent::WindowsChanged)
                     }
+                    TIMER_PREVIEW_SHOW => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_SHOW);
+                        }
+                        Some(MultiOverlayEvent::PreviewShowTimer)
+                    }
+                    TIMER_PREVIEW_HIDE => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_HIDE);
+                        }
+                        Some(MultiOverlayEvent::PreviewHideTimer)
+                    }
                     _ => None,
                 },
                 WM_DISPLAYCHANGE | WM_DPICHANGED => Some(MultiOverlayEvent::DisplayChanged),
@@ -1078,11 +1257,78 @@ unsafe extern "system" fn overlay_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+unsafe fn paint_preview_window(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    if hdc.is_invalid() {
+        return;
+    }
+    let frame_opt = ACTIVE_MULTI.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref()?.preview_frame.clone())
+    });
+    if let Some(frame) = frame_opt {
+        let w = frame.width as i32;
+        let h = frame.height as i32;
+        let expected = (frame.width as usize) * (frame.height as usize) * 4;
+        if w > 0 && h > 0 && frame.rgba.len() == expected {
+            unsafe {
+                let mem_dc = CreateCompatibleDC(Some(hdc));
+                if !mem_dc.is_invalid() {
+                    let bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: w,
+                            biHeight: -h,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+                    if let Ok(dib) =
+                        CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                        && !bits.is_null()
+                    {
+                        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, expected);
+                        for i in (0..expected).step_by(4) {
+                            dst[i] = frame.rgba[i + 2]; // B
+                            dst[i + 1] = frame.rgba[i + 1]; // G
+                            dst[i + 2] = frame.rgba[i]; // R
+                            dst[i + 3] = 255;
+                        }
+                        let old = SelectObject(mem_dc, dib.into());
+                        let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
+                        SelectObject(mem_dc, old);
+                        let _ = DeleteObject(dib.into());
+                    }
+                    let _ = DeleteDC(mem_dc);
+                }
+            }
+        }
+    }
+    unsafe {
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
 /// Returns the HWND pointer value of the active primary bar overlay window, if running.
 pub fn active_overlay_hwnd() -> Option<u64> {
     ACTIVE_MULTI.with(|slot| {
         slot.try_borrow()
             .ok()
             .and_then(|g| g.as_ref()?.bars.first().map(|b| b.hwnd.0 as u64))
+    })
+}
+
+/// Returns the HWND pointer value of the non-layered live DWM preview window, if running.
+pub fn active_preview_hwnd() -> Option<u64> {
+    ACTIVE_MULTI.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.preview_hwnd.0 as u64))
     })
 }
