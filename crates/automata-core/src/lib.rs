@@ -16,9 +16,9 @@ pub mod search;
 pub mod settings;
 
 pub use apps::{
-    AppGroup, AudioDevice, CallAppKind, RevealContext, WindowInfo, desktop_tag_color,
-    detect_call_app, group_windows, looks_like_secret, next_audio_device, should_smart_reveal,
-    split_windows,
+    AppGroup, AudioDevice, CallAppKind, RevealContext, TaskbarEntry, WindowInfo, desktop_tag_color,
+    detect_call_app, group_windows, looks_like_secret, merged_taskbar_entries, next_audio_device,
+    pin_or_unpin_app, reorder_pinned_app, resolve_app_identity, should_smart_reveal, split_windows,
 };
 pub use calc::{CalcResult, evaluate, evaluate_date_math, evaluate_query};
 pub use calendar::{HijriDate, SimpleDate, days_in_month, is_leap_year};
@@ -305,6 +305,93 @@ dock_distance = 50
         ];
         assert_eq!(next_audio_device(&devices, "a").unwrap().id, "c");
         assert_eq!(next_audio_device(&devices, "c").unwrap().id, "a");
+    }
+
+    #[test]
+    fn priority0_app_identity_merging_and_pin_reorder() {
+        assert_eq!(
+            resolve_app_identity(
+                Some("Microsoft.VisualStudioCode"),
+                Some("C:\\Apps\\Code.exe"),
+                "Code.exe",
+                "Chrome_WidgetWin_1",
+                1
+            ),
+            "aumid:microsoft.visualstudiocode"
+        );
+        assert_eq!(
+            resolve_app_identity(
+                None,
+                Some("C:/Windows/System32/ApplicationFrameHost.exe"),
+                "ApplicationFrameHost.exe",
+                "SettingsClass",
+                2
+            ),
+            "path:c:\\windows\\system32\\applicationframehost.exe|cls:settingsclass"
+        );
+        assert_eq!(
+            resolve_app_identity(None, None, "", "CustomWnd", 3),
+            "cls:customwnd"
+        );
+
+        let mut cfg = Config::default();
+        let wins = [
+            WindowInfo {
+                hwnd: 10,
+                app_id: "path:c:\\apps\\notepad.exe".into(),
+                title: "Notes.txt".into(),
+                exe_name: "notepad.exe".into(),
+                monitor_id: "mon1".into(),
+                desktop_index: 0,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                active: true,
+                flashing: false,
+            },
+            WindowInfo {
+                hwnd: 11,
+                app_id: "path:c:\\apps\\notepad.exe".into(),
+                title: "Draft.md".into(),
+                exe_name: "notepad.exe".into(),
+                monitor_id: "mon1".into(),
+                desktop_index: 0,
+                minimized: true,
+                maximized: false,
+                fullscreen: false,
+                active: false,
+                flashing: false,
+            },
+        ];
+        let combined = merged_taskbar_entries(&cfg.pinned_apps, &wins, CombineMode::Always, false);
+        let notepad = combined
+            .iter()
+            .find(|e| e.executable == "notepad.exe")
+            .unwrap();
+        assert!(!notepad.pinned);
+        assert!(notepad.active);
+        assert_eq!(notepad.windows.len(), 2);
+
+        let uncombined = merged_taskbar_entries(&cfg.pinned_apps, &wins, CombineMode::Never, false);
+        assert_eq!(
+            uncombined
+                .iter()
+                .filter(|e| e.executable == "notepad.exe")
+                .count(),
+            2
+        );
+
+        // Pin & unpin + reorder
+        assert!(pin_or_unpin_app(&mut cfg.pinned_apps, notepad));
+        assert!(
+            cfg.pinned_apps
+                .iter()
+                .any(|p| p.executable == "notepad.exe")
+        );
+        let len_before = cfg.pinned_apps.len();
+        assert!(reorder_pinned_app(&mut cfg.pinned_apps, len_before - 1, 0));
+        assert_eq!(cfg.pinned_apps[0].executable, "notepad.exe");
+        assert!(!pin_or_unpin_app(&mut cfg.pinned_apps, notepad));
     }
 
     #[test]

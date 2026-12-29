@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 
-use automata_shapes::Color;
+use automata_shapes::{Color, Edge, Rect};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -26,11 +26,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+use crate::appbar::AppBarRegistration;
 use crate::winevent::WinEventWatcher;
 
 const TIMER_CLOCK: usize = 1;
 const TIMER_ANIM: usize = 2;
 const TIMER_WINEVENT_DEBOUNCE: usize = 3;
+
+/// Optional AppBar reservation rectangle passed to the overlay host.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppBarSpec {
+    pub edge: Edge,
+    pub monitor_bounds: Rect,
+    pub thickness_px: i32,
+}
 
 /// Events delivered from the Win32 layered overlay windows to `automata-shell`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +80,9 @@ pub struct OverlayOutput {
     pub want_animation_timer: bool,
     /// When `Some(ms)`, arms the single-shot minute-aligned clock timer.
     pub next_clock_tick_ms: Option<u32>,
+    /// When `Some(Some(spec))`, registers/updates the AppBar work-area edge.
+    /// When `Some(None)`, unregisters any active AppBar reservation.
+    pub appbar: Option<Option<AppBarSpec>>,
     pub quit: bool,
 }
 
@@ -96,15 +108,28 @@ struct ActiveOverlay {
     popup_hwnd: HWND,
     anim_timer_on: bool,
     popup_visible: bool,
+    appbar_cb_msg: u32,
+    appbar: Option<AppBarRegistration>,
     handler: Option<EventHandler>,
+}
+
+/// Runs a live dual-window per-pixel-alpha overlay without AppBar reservation
+/// (used by safe `--try` mode).
+pub fn run_layered_overlay(
+    initial_bar: OverlayFrame,
+    initial_clock_delay_ms: u32,
+    handler: impl FnMut(OverlayEvent) -> OverlayOutput + 'static,
+) -> Result<(), String> {
+    run_layered_overlay_with_appbar(initial_bar, initial_clock_delay_ms, None, handler)
 }
 
 /// Runs a live dual-window per-pixel-alpha overlay (dock bar + on-demand
 /// interactive popup) driven by WinEvent hooks, a minute-aligned clock timer,
-/// and an idle-off animation timer.
-pub fn run_layered_overlay(
+/// an idle-off animation timer, and optional AppBar work-area reservation.
+pub fn run_layered_overlay_with_appbar(
     initial_bar: OverlayFrame,
     initial_clock_delay_ms: u32,
+    initial_appbar: Option<AppBarSpec>,
     handler: impl FnMut(OverlayEvent) -> OverlayOutput + 'static,
 ) -> Result<(), String> {
     let class_name = w!("VOLATILE_OVERLAY_WINDOW");
@@ -124,6 +149,7 @@ pub fn run_layered_overlay(
 
         let tb_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED_MSG.with(|c| *c.borrow_mut() = tb_msg);
+        let appbar_cb_msg = RegisterWindowMessageW(w!("VOLATILE_APPBAR_CALLBACK"));
 
         let bar_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -176,12 +202,22 @@ pub fn run_layered_overlay(
             None,
         );
 
+        let mut appbar = None;
+        if let Some(spec) = initial_appbar
+            && let Ok(mut reg) = AppBarRegistration::register(bar_hwnd.0 as u64, appbar_cb_msg)
+        {
+            let _ = reg.set_edge_rect(spec.edge, spec.monitor_bounds, spec.thickness_px);
+            appbar = Some(reg);
+        }
+
         ACTIVE_STATE.with(|slot| {
             *slot.borrow_mut() = Some(ActiveOverlay {
                 bar_hwnd,
                 popup_hwnd,
                 anim_timer_on: false,
                 popup_visible: false,
+                appbar_cb_msg,
+                appbar,
                 handler: Some(Box::new(handler)),
             });
         });
@@ -203,7 +239,11 @@ pub fn run_layered_overlay(
         let _ = KillTimer(Some(bar_hwnd), TIMER_WINEVENT_DEBOUNCE);
 
         ACTIVE_STATE.with(|slot| {
-            *slot.borrow_mut() = None;
+            if let Some(mut active) = slot.borrow_mut().take()
+                && let Some(mut reg) = active.appbar.take()
+            {
+                reg.unregister();
+            }
         });
     }
     Ok(())
@@ -397,11 +437,21 @@ unsafe extern "system" fn overlay_wndproc(
                 active.popup_hwnd,
                 active.anim_timer_on,
                 active.popup_visible,
+                active.appbar_cb_msg,
+                active.appbar.take(),
                 handler,
             ))
         });
 
-        let Some((bar_hwnd, popup_hwnd, mut anim_timer_on, mut popup_visible, mut handler)) = taken
+        let Some((
+            bar_hwnd,
+            popup_hwnd,
+            mut anim_timer_on,
+            mut popup_visible,
+            appbar_cb_msg,
+            mut appbar,
+            mut handler,
+        )) = taken
         else {
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         };
@@ -468,6 +518,33 @@ unsafe extern "system" fn overlay_wndproc(
             }
         }
 
+        if let Some(ab_upd) = out.appbar {
+            match ab_upd {
+                None => {
+                    if let Some(mut reg) = appbar.take() {
+                        reg.unregister();
+                    }
+                }
+                Some(spec) => {
+                    if matches!(ev, OverlayEvent::ExplorerRestarted)
+                        && let Some(mut reg) = appbar.take()
+                    {
+                        reg.unregister();
+                    }
+                    if appbar.is_none()
+                        && let Ok(reg) =
+                            AppBarRegistration::register(bar_hwnd.0 as u64, appbar_cb_msg)
+                    {
+                        appbar = Some(reg);
+                    }
+                    if let Some(ref mut reg) = appbar {
+                        let _ =
+                            reg.set_edge_rect(spec.edge, spec.monitor_bounds, spec.thickness_px);
+                    }
+                }
+            }
+        }
+
         // Restore handler and updated flags before leaving wndproc.
         ACTIVE_STATE.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut()
@@ -475,6 +552,7 @@ unsafe extern "system" fn overlay_wndproc(
             {
                 active.anim_timer_on = anim_timer_on;
                 active.popup_visible = popup_visible;
+                active.appbar = appbar;
                 active.handler = Some(handler);
             }
         });

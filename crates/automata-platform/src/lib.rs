@@ -41,8 +41,8 @@ pub use hotkeys::GlobalHotkey;
 pub use http::{HttpError, https_get};
 pub use ocr::{OcrError, is_ocr_available, recognize_bgra8};
 pub use overlay::{
-    OverlayEvent, OverlayFrame, OverlayOutput, PopupUpdate, active_overlay_hwnd,
-    run_layered_overlay,
+    AppBarSpec, OverlayEvent, OverlayFrame, OverlayOutput, PopupUpdate, active_overlay_hwnd,
+    run_layered_overlay, run_layered_overlay_with_appbar,
 };
 pub use paths::AppPaths;
 pub use recovery::{
@@ -51,9 +51,10 @@ pub use recovery::{
 };
 pub use virtual_desktops::{is_window_on_current_desktop, window_desktop_id};
 pub use windows_mgr::{
-    MonitorDescriptor, activate_window, bring_call_app_forward, close_window, enumerate_monitors,
-    enumerate_windows, is_foreground_fullscreen, launch_app, minimize_window, open_cast_settings,
-    open_network_settings, open_safe_uri, open_sound_settings,
+    MonitorDescriptor, activate_window, bring_call_app_forward, clamp_rect_to_monitors,
+    close_window, enumerate_monitors, enumerate_windows, extract_window_icon_rgba,
+    is_foreground_fullscreen, launch_app, minimize_window, open_cast_settings,
+    open_network_settings, open_safe_uri, open_sound_settings, query_process_exe_path_for_hwnd,
 };
 pub use winevent::WinEventWatcher;
 
@@ -121,5 +122,20 @@ mod tests {
         let _ = active_high_contrast_palette();
         let _ = enumerate_monitors();
         let _ = query_network_status();
+    }
+
+    #[test]
+    fn clamp_rect_keeps_taskbar_on_screen_after_disconnect() {
+        let mons = [MonitorDescriptor {
+            id: "DISPLAY1".into(),
+            is_primary: true,
+            bounds: automata_shapes::Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            work_area: automata_shapes::Rect::new(0.0, 0.0, 1920.0, 1032.0),
+            dpi_scale: 1.0,
+        }];
+        let stranded = automata_shapes::Rect::new(2600.0, 400.0, 104.0, 1080.0);
+        let safe = clamp_rect_to_monitors(stranded, &mons);
+        assert!(safe.left() >= 0.0 && safe.right() <= 1920.0);
+        assert!(safe.top() >= 0.0 && safe.bottom() <= 1080.0);
     }
 }

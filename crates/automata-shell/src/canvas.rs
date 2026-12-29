@@ -4,6 +4,8 @@
 //! rendering, live `automata-motion` hover/press/panel FX, and Uniscribe/GDI
 //! UTF-8 text masks.
 
+use std::collections::HashMap;
+
 use automata_compose::{GlassSpec, ShadowNineGridBitmap, build_shadow_nine_grid_bgra};
 use automata_core::{Config, IndicatorStyle, QrCode};
 use automata_shapes::{Color, CornerRadii, Edge, Insets, Palette, Rect, ShadowSpec, ThemeMode};
@@ -349,6 +351,69 @@ impl Canvas {
         self.draw_text(text, tx, ty, scale, color);
     }
 
+    pub(crate) fn draw_rgba_icon(&mut self, iw: u32, ih: u32, rgba: &[u8], dst: Rect) {
+        if iw == 0 || ih == 0 || rgba.len() < (iw as usize) * (ih as usize) * 4 || dst.is_empty() {
+            return;
+        }
+        let x0 = dst.left().floor().max(0.0) as i32;
+        let y0 = dst.top().floor().max(0.0) as i32;
+        let x1 = dst.right().ceil().min(self.width as f32) as i32;
+        let y1 = dst.bottom().ceil().min(self.height as f32) as i32;
+        let sw = iw as f32;
+        let sh = ih as f32;
+        let max_sx = (iw - 1) as f32;
+        let max_sy = (ih - 1) as f32;
+
+        let sample = |sx: u32, sy: u32| -> [f32; 4] {
+            let idx = ((sy as usize) * (iw as usize) + (sx as usize)) * 4;
+            let a = rgba[idx + 3] as f32 / 255.0;
+            // Premultiply for clean bilinear filtering without dark fringes.
+            [
+                rgba[idx] as f32 * a,
+                rgba[idx + 1] as f32 * a,
+                rgba[idx + 2] as f32 * a,
+                a,
+            ]
+        };
+
+        for y in y0..y1 {
+            let v = (((y as f32 + 0.5 - dst.top()) / dst.height) * sh - 0.5).clamp(0.0, max_sy);
+            let sy0 = v.floor() as u32;
+            let sy1 = (sy0 + 1).min(ih - 1);
+            let fy = v - sy0 as f32;
+            for x in x0..x1 {
+                let u = (((x as f32 + 0.5 - dst.left()) / dst.width) * sw - 0.5).clamp(0.0, max_sx);
+                let sx0 = u.floor() as u32;
+                let sx1 = (sx0 + 1).min(iw - 1);
+                let fx = u - sx0 as f32;
+
+                let p00 = sample(sx0, sy0);
+                let p10 = sample(sx1, sy0);
+                let p01 = sample(sx0, sy1);
+                let p11 = sample(sx1, sy1);
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                let a = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+                if a <= 0.004 {
+                    continue;
+                }
+                let r = ((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) / a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g = ((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) / a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = ((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) / a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let alpha = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+                self.blend_pixel(x, y, Color::rgba(r, g, b, alpha));
+            }
+        }
+    }
+
     pub(crate) fn scale_all_alpha(&mut self, alpha: f32) {
         let a = alpha.clamp(0.0, 1.0);
         if a >= 0.999 {
@@ -367,7 +432,7 @@ pub(crate) fn render_scene(
     palette: &Palette,
     preview_wallpaper: bool,
 ) -> Canvas {
-    render_scene_fx(scene, cfg, palette, preview_wallpaper, None, 1.0)
+    render_scene_ex(scene, cfg, palette, preview_wallpaper, None, 1.0, None)
 }
 
 /// Renders a scene with optional live `automata-motion` hover/press spring FX
@@ -379,6 +444,30 @@ pub(crate) fn render_scene_fx(
     preview_wallpaper: bool,
     fx: Option<&AnimationSnapshot>,
     master_alpha: f32,
+) -> Canvas {
+    render_scene_ex(
+        scene,
+        cfg,
+        palette,
+        preview_wallpaper,
+        fx,
+        master_alpha,
+        None,
+    )
+}
+
+/// Cached native RGBA8 app icons keyed by resolved app identity or node id.
+pub(crate) type IconMap = HashMap<String, (u32, u32, Vec<u8>)>;
+
+/// Renders a scene with optional live spring FX and extracted native app icons.
+pub(crate) fn render_scene_ex(
+    scene: &ViewScene,
+    cfg: &Config,
+    palette: &Palette,
+    preview_wallpaper: bool,
+    fx: Option<&AnimationSnapshot>,
+    master_alpha: f32,
+    icon_map: Option<&IconMap>,
 ) -> Canvas {
     let mut canvas = Canvas::new(scene.width, scene.height, Color::TRANSPARENT);
     if preview_wallpaper {
@@ -588,13 +677,14 @@ pub(crate) fn render_scene_fx(
                 );
             }
             NodeKind::AppButton => {
+                let fallback_key = app_fallback_key(&node.id, &node.secondary);
                 let ic_col = node
                     .accent
-                    .unwrap_or_else(|| app_tile_color(&node.secondary, palette.accent));
+                    .unwrap_or_else(|| app_tile_color(fallback_key, palette.accent));
                 if node.active {
                     canvas.fill_rounded_rect(r, CornerRadii::uniform(8.0), palette.surface_hover);
                 }
-                let icon_sz = (r.height.min(r.width) * 0.62).clamp(18.0, 28.0);
+                let icon_sz = (r.height.min(r.width) * 0.62).clamp(18.0, 36.0);
                 let ix = if cfg.layout.show_app_labels && r.width > icon_sz + 24.0 {
                     if scene.is_rtl {
                         r.right() - icon_sz - 6.0
@@ -607,7 +697,16 @@ pub(crate) fn render_scene_fx(
                 let iy =
                     center.y - icon_sz * 0.5 - if node.indicator_count > 0 { 1.5 } else { 0.0 };
                 let icon_rect = Rect::new(ix, iy, icon_sz, icon_sz);
-                draw_app_icon(&mut canvas, &node.secondary, &node.label, icon_rect, ic_col);
+                let cached_icon = icon_map.and_then(|map| {
+                    map.get(&node.secondary)
+                        .or_else(|| map.get(&node.id))
+                        .or_else(|| node.id.strip_prefix("app:").and_then(|k| map.get(k)))
+                });
+                if let Some((iw, ih, rgba)) = cached_icon {
+                    canvas.draw_rgba_icon(*iw, *ih, rgba, icon_rect);
+                } else {
+                    draw_app_icon(&mut canvas, fallback_key, &node.label, icon_rect, ic_col);
+                }
                 if cfg.layout.show_app_labels && r.width > icon_sz + 24.0 {
                     let tx = if scene.is_rtl {
                         r.left() + 6.0
@@ -621,6 +720,22 @@ pub(crate) fn render_scene_fx(
                         1,
                         palette.text_primary,
                     );
+                }
+                if node.indicator_count >= 2 {
+                    let count_txt = if node.indicator_count > 9 {
+                        "9+".to_string()
+                    } else {
+                        format!("{}", node.indicator_count)
+                    };
+                    let pill_w = if count_txt.len() > 1 { 17.0 } else { 13.0 };
+                    let pill_r = Rect::new(
+                        ix + icon_sz - pill_w * 0.65,
+                        iy + icon_sz - 9.0,
+                        pill_w,
+                        12.0,
+                    );
+                    canvas.fill_rounded_rect(pill_r, CornerRadii::uniform(6.0), palette.accent);
+                    canvas.draw_text_centered(&count_txt, pill_r, 1, palette.accent_text);
                 }
                 if node.indicator_count > 0
                     && cfg.appearance.indicator_style != IndicatorStyle::None
@@ -1142,6 +1257,25 @@ fn map_9grid(coord: f32, total_dst: f32, start_slice: f32, end_slice: f32, total
         let mid_dst = (total_dst - start_slice - end_slice).max(1.0);
         let mid_src = (total_src - start_slice - end_slice).max(1.0);
         start_slice + ((coord - start_slice) / mid_dst) * mid_src
+    }
+}
+
+fn app_fallback_key<'a>(node_id: &'a str, secondary: &'a str) -> &'a str {
+    let raw = node_id.strip_prefix("app:").unwrap_or(node_id);
+    if matches!(raw, "explorer" | "terminal" | "browser" | "settings") {
+        return raw;
+    }
+    let s = secondary.to_ascii_lowercase();
+    if s.contains("explorer.exe") {
+        "explorer"
+    } else if s.contains("wt.exe") || s.contains("windowsterminal") {
+        "terminal"
+    } else if s.contains("msedge.exe") || s.contains("chrome.exe") || s.contains("firefox.exe") {
+        "browser"
+    } else if s.contains("systemsettings.exe") || s.contains("settings") {
+        "settings"
+    } else {
+        secondary
     }
 }
 

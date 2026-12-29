@@ -2,6 +2,27 @@
 
 All notable changes to VOLATILE are documented in this file.
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- **Priority 0 core taskbar rebuild**:
+  - Multi-signal application identity resolution (`automata_core::resolve_app_identity`: AUMID via `PKEY_AppUserModel_ID` → normalized exe path + host class → exe+class → class → hwnd).
+  - Live merged taskbar buttons (`merged_taskbar_entries`) showing pinned apps plus live unpinned running windows grouped by `CombineMode` (including `WhenFull` pressure folding).
+  - Core pin/unpin and reorder helpers (`pin_or_unpin_app`, `reorder_pinned_app`), wired to right-click pin/unpin on taskbar app buttons with live `config.toml` persistence.
+  - On-demand native Win32 HICON extraction (`extract_window_icon_rgba`) with `WM_GETICON` → `GetClassLongPtrW` → `SHGetFileInfoW` fallback, top-down 32-bit DIB rendering, legacy 1-bit mask alpha recovery, premultiplied bilinear downsampling (`Canvas::draw_rgba_icon`), and a bounded 128-entry `icon_cache`.
+  - Window count badge pills (`2`..`9+`) on grouped taskbar app buttons.
+  - Per-monitor DPI scaling (`MonitorDescriptor.dpi_scale` via `GetDpiForMonitor` / `MDT_EFFECTIVE_DPI`) and monitor-disconnect clamping (`clamp_rect_to_monitors`).
+  - Normal-mode (`volatile.exe` without `--try`) `AppBarRegistration` work-area reservation + Explorer taskbar hiding via `run_layered_overlay_with_appbar`, persisting `recovery.json` *before* hiding, re-applying on `ExplorerRestarted`/`DisplayChanged`, and leaving `--try` 100% untouched.
+- Added `actions/cache@v5` Cargo registry and build-artifact caching to `.github/workflows/ci.yml`.
+- Added unit tests for multi-signal identity/merging/pin-reorder, monitor clamping, live unpinned app layout, and fake weather removal (42 total passing tests).
+
+### Changed
+- Removed hardcoded `"21°"` / `"21° Clear"` weather placeholders from the search box, Dynamic Pill, and Widgets panel under the zero-cost offline core-first directive.
+- Trimmed unused `UI_Composition` and `UI_Composition_Desktop` features from `crates/automata-compose/Cargo.toml`.
+
+### Fixed
+- Earlier live-testing fixes preserved and built upon: `RefCell` Win32 re-entrancy panic fix (`06751ec`) and 4-edge layout positioning, text/shadow caching, procedural vector icons, weekday headers, and vertical stacked clock (`d97ec0c`).
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

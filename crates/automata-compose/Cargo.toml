@@ -10,8 +10,6 @@ description = "Native Direct2D, DirectWrite, Windows.UI.Composition, and DWM gla
 automata-core.workspace = true
 automata-shapes.workspace = true
 windows = { workspace = true, features = [
-    "UI_Composition",
-    "UI_Composition_Desktop",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",

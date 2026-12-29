@@ -98,6 +98,7 @@ mod tests {
                     layout::BarDynamic {
                         active_desktop: 0,
                         is_rtl: false,
+                        dpi_scale: 1.0,
                         time_text: "20:40",
                         date_text: "29 Dec",
                         pill_override: None,
@@ -151,6 +152,7 @@ mod tests {
             layout::BarDynamic {
                 active_desktop: 0,
                 is_rtl: false,
+                dpi_scale: 1.0,
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -168,6 +170,7 @@ mod tests {
             layout::BarDynamic {
                 active_desktop: 0,
                 is_rtl: true,
+                dpi_scale: 1.0,
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -264,6 +267,7 @@ mod tests {
             layout::BarDynamic {
                 active_desktop: 0,
                 is_rtl: false,
+                dpi_scale: 1.0,
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -285,6 +289,7 @@ mod tests {
                 layout::BarDynamic {
                     active_desktop: 0,
                     is_rtl: false,
+                    dpi_scale: 1.0,
                     time_text: "20:40",
                     date_text: "29 Dec",
                     pill_override: None,
@@ -321,5 +326,55 @@ mod tests {
         assert_eq!(calc.calc_text.as_deref(), Some("= 144"));
         let timer = panels::eval_start_search("15m tea", today);
         assert_eq!(timer.timer_secs, Some((900, "tea".into())));
+    }
+
+    #[test]
+    fn live_unpinned_apps_appear_and_fake_weather_is_removed() {
+        let mut cfg = Config::default();
+        cfg.pill.resting_state = automata_core::PillRestingState::Weather;
+        let loc = state::load_localizer("en");
+        let wins = [automata_core::WindowInfo {
+            hwnd: 99,
+            app_id: "aumid:corp.notes.app".into(),
+            title: "Notes".into(),
+            exe_name: "notes.exe".into(),
+            monitor_id: "DISPLAY1".into(),
+            desktop_index: 0,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            active: true,
+            flashing: false,
+        }];
+        let sc = layout::compute_bar_scene(
+            "bar",
+            1280,
+            88,
+            &cfg,
+            &loc,
+            &wins,
+            layout::BarDynamic {
+                active_desktop: 0,
+                is_rtl: false,
+                dpi_scale: 1.0,
+                time_text: "20:40",
+                date_text: "29 Dec",
+                pill_override: None,
+                greeting_key: "pill.greeting.afternoon",
+                has_active_timer: false,
+            },
+        );
+        assert!(
+            sc.nodes
+                .iter()
+                .any(|n| n.kind == layout::NodeKind::AppButton && n.label == "notes"),
+            "live unpinned running app should appear in the bar"
+        );
+        assert!(
+            !sc.nodes
+                .iter()
+                .any(|n| n.label.contains("21°") || n.secondary.contains("21°")),
+            "fake hardcoded weather text must not appear"
+        );
     }
 }

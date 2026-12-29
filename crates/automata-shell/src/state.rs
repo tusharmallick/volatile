@@ -3,25 +3,28 @@
 //! Start/Widgets/Quick Settings/Clock/Clipboard/editable Settings), and offline
 //! renderer for VOLATILE.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use automata_core::{
-    Catalog, Config, Localizer, SettingsPage, SimpleDate, WindowInfo, catalog_filename,
+    Catalog, Config, Localizer, SettingsPage, SimpleDate, TaskbarEntry, WindowInfo,
+    catalog_filename, merged_taskbar_entries, pin_or_unpin_app,
 };
 use automata_motion::MotionPolicy;
 use automata_platform::{
-    AppPaths, ClipboardStore, LocalClockSnapshot, OverlayEvent, OverlayFrame, OverlayOutput,
-    PopupUpdate, RecoveryState, activate_window, active_high_contrast_palette, enumerate_monitors,
-    enumerate_windows, get_master_volume, launch_app, minimize_window, open_network_settings,
-    open_safe_uri, open_sound_settings, prefers_reduced_motion, query_network_status,
-    query_tablet_posture, read_clipboard_text, restore_native_taskbars, run_layered_overlay,
-    set_master_mute, set_master_volume, system_uses_light_theme, windows_accent_color,
-    write_clipboard_text,
+    AppBarSpec, AppPaths, ClipboardStore, LocalClockSnapshot, MonitorDescriptor, OverlayEvent,
+    OverlayFrame, OverlayOutput, PopupUpdate, RecoveryState, activate_window,
+    active_high_contrast_palette, clamp_rect_to_monitors, enumerate_monitors, enumerate_windows,
+    extract_window_icon_rgba, get_master_volume, hide_native_taskbars, launch_app, minimize_window,
+    open_network_settings, open_safe_uri, open_sound_settings, prefers_reduced_motion,
+    query_network_status, query_process_exe_path_for_hwnd, query_tablet_posture,
+    read_clipboard_text, restore_native_taskbars, run_layered_overlay_with_appbar, set_master_mute,
+    set_master_volume, system_uses_light_theme, windows_accent_color, write_clipboard_text,
 };
-use automata_shapes::{Color, Palette, ThemeMode, generate_palette};
+use automata_shapes::{Color, Edge, Palette, Rect, ThemeMode, generate_palette};
 
 use crate::animator::ShellAnimator;
-use crate::canvas::{render_scene, render_scene_fx};
+use crate::canvas::{render_scene, render_scene_ex, render_scene_fx};
 use crate::cli::RenderArgs;
 use crate::layout::{
     BarDynamic, PanelContext, ViewScene, compute_bar_scene, compute_panel_scene,
@@ -107,6 +110,7 @@ pub(crate) fn run_offline_render(args: &RenderArgs) -> Result<(), String> {
             BarDynamic {
                 active_desktop: 0,
                 is_rtl,
+                dpi_scale: 1.0,
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -161,6 +165,12 @@ struct LiveShell {
     animator: ShellAnimator,
     clock: LocalClockSnapshot,
     windows: Vec<WindowInfo>,
+    merged_entries: Vec<TaskbarEntry>,
+    icon_cache: HashMap<String, (u32, u32, Vec<u8>)>,
+    monitors: Vec<MonitorDescriptor>,
+    monitor_bounds: Rect,
+    dpi_scale: f32,
+    replace_explorer: bool,
     screen_w: u32,
     screen_h: u32,
     bar_h: u32,
@@ -206,23 +216,101 @@ impl LiveShell {
         self.animator.set_policy(policy);
     }
 
+    /// Recomputes merged taskbar entries and extracts native HICONs strictly
+    /// on demand (startup + WinEvent notifications, zero polling).
+    fn sync_entries_and_icons(&mut self) {
+        self.merged_entries = merged_taskbar_entries(
+            &self.cfg.pinned_apps,
+            &self.windows,
+            self.cfg.taskbar.combine_mode,
+            false,
+        );
+        for entry in &self.merged_entries {
+            if let Some(first_win) = entry.windows.first()
+                && !self.icon_cache.contains_key(&entry.app_id)
+            {
+                if self.icon_cache.len() >= 128 {
+                    continue;
+                }
+                let exe_path = query_process_exe_path_for_hwnd(first_win.hwnd);
+                if let Some(icon) =
+                    extract_window_icon_rgba(first_win.hwnd, exe_path.as_deref(), 48)
+                {
+                    self.icon_cache.insert(entry.app_id.clone(), icon);
+                }
+            }
+        }
+    }
+
+    fn current_appbar_spec(&self) -> Option<AppBarSpec> {
+        if !self.replace_explorer {
+            return None;
+        }
+        let edge: Edge = self.cfg.layout.edge.into();
+        let dpi = self.dpi_scale.clamp(0.75, 3.0);
+        let ui = self.cfg.layout.ui_scale.clamp(70, 150) as f32 / 100.0;
+        let (base_h, _, _) = self.cfg.layout.size_preset.metrics();
+        let float_pad = if self.cfg.layout.floating_dock {
+            (self.cfg.layout.dock_distance.min(24) as f32 * ui * dpi).round()
+        } else {
+            0.0
+        };
+        let thickness = (base_h * ui * dpi).round().clamp(28.0, 140.0);
+        let reserved = match edge {
+            Edge::Bottom | Edge::Top => (thickness + float_pad + 2.0).round() as i32,
+            Edge::Left | Edge::Right => {
+                ((thickness + 24.0 * dpi).clamp(58.0 * dpi, 136.0) + float_pad + 2.0).round() as i32
+            }
+        };
+        Some(AppBarSpec {
+            edge,
+            monitor_bounds: self.monitor_bounds,
+            thickness_px: reserved,
+        })
+    }
+
     /// Computes the exact Win32 overlay `(x, y, width, height)` for the active
-    /// screen edge so Top goes flush to `y = 0` and Left/Right get the full
-    /// vertical height of the display without ever clipping!
+    /// screen edge so Top goes flush to `y = 0`, Left/Right get full height,
+    /// DPI scaling fits without clipping, and disconnects clamp onto valid displays.
     fn bar_window_rect(&self) -> (i32, i32, u32, u32) {
         let edge = self.cfg.layout.edge;
-        let thick = self.bar_h.clamp(72, 96);
-        match edge {
-            automata_core::DockEdge::Bottom => (
-                0,
-                (self.screen_h as i32) - (thick as i32),
-                self.screen_w,
-                thick,
+        let dpi = self.dpi_scale.clamp(0.75, 3.0);
+        let ui = self.cfg.layout.ui_scale.clamp(70, 150) as f32 / 100.0;
+        let (base_h, _, _) = self.cfg.layout.size_preset.metrics();
+        let float_pad = if self.cfg.layout.floating_dock {
+            (self.cfg.layout.dock_distance.min(24) as f32 * ui * dpi).round()
+        } else {
+            0.0
+        };
+        let needed_h = ((base_h * ui * dpi).round() + float_pad + 32.0).clamp(72.0, 168.0);
+        let needed_w =
+            ((base_h * ui * dpi).round() + 24.0 * dpi + float_pad + 20.0).clamp(92.0, 168.0);
+        let thick_h = (self.bar_h as f32).max(needed_h);
+        let bx = self.monitor_bounds.left();
+        let by = self.monitor_bounds.top();
+        let raw = match edge {
+            automata_core::DockEdge::Bottom => Rect::new(
+                bx,
+                by + self.screen_h as f32 - thick_h,
+                self.screen_w as f32,
+                thick_h,
             ),
-            automata_core::DockEdge::Top => (0, 0, self.screen_w, thick),
-            automata_core::DockEdge::Left => (0, 0, 104, self.screen_h),
-            automata_core::DockEdge::Right => ((self.screen_w as i32) - 104, 0, 104, self.screen_h),
-        }
+            automata_core::DockEdge::Top => Rect::new(bx, by, self.screen_w as f32, thick_h),
+            automata_core::DockEdge::Left => Rect::new(bx, by, needed_w, self.screen_h as f32),
+            automata_core::DockEdge::Right => Rect::new(
+                bx + self.screen_w as f32 - needed_w,
+                by,
+                needed_w,
+                self.screen_h as f32,
+            ),
+        };
+        let safe = clamp_rect_to_monitors(raw, &self.monitors);
+        (
+            safe.x.round() as i32,
+            safe.y.round() as i32,
+            safe.width.round().max(32.0) as u32,
+            safe.height.round().max(32.0) as u32,
+        )
     }
 
     fn render_bar(&mut self) -> OverlayFrame {
@@ -248,6 +336,7 @@ impl LiveShell {
             BarDynamic {
                 active_desktop: 0,
                 is_rtl: self.is_rtl(),
+                dpi_scale: self.dpi_scale,
                 time_text: &time_txt,
                 date_text: &date_txt,
                 pill_override: timer_str.as_deref(),
@@ -256,7 +345,15 @@ impl LiveShell {
             },
         );
         let fx = self.animator.snapshot();
-        let canvas = render_scene_fx(&scene, &self.cfg, &self.palette, false, Some(&fx), 1.0);
+        let canvas = render_scene_ex(
+            &scene,
+            &self.cfg,
+            &self.palette,
+            false,
+            Some(&fx),
+            1.0,
+            Some(&self.icon_cache),
+        );
         self.bar_scene = scene;
         OverlayFrame {
             x: wx,
@@ -480,25 +577,19 @@ impl LiveShell {
                             let _ = restore_native_taskbars();
                         }
                         other if other.starts_with("app:") => {
-                            let app_id = &other[4..];
-                            if let Some(pin) = self
-                                .cfg
-                                .pinned_apps
+                            let entry_id = &other[4..];
+                            if let Some(entry) = self
+                                .merged_entries
                                 .iter()
-                                .find(|p| p.id == app_id)
+                                .find(|e| e.id == entry_id)
                                 .cloned()
                             {
-                                if let Some(win) = self.windows.iter().find(|w| {
-                                    w.exe_name.eq_ignore_ascii_case(&pin.executable)
-                                        || w.app_id.eq_ignore_ascii_case(&pin.id)
-                                }) {
-                                    if win.active {
-                                        minimize_window(win.hwnd);
-                                    } else {
-                                        activate_window(win.hwnd);
-                                    }
-                                } else {
-                                    let _ = launch_app(&pin.executable);
+                                if let Some(active_win) = entry.windows.iter().find(|w| w.active) {
+                                    minimize_window(active_win.hwnd);
+                                } else if let Some(first_win) = entry.windows.first() {
+                                    activate_window(first_win.hwnd);
+                                } else if !entry.executable.is_empty() {
+                                    let _ = launch_app(&entry.executable);
                                 }
                             }
                         }
@@ -506,9 +597,32 @@ impl LiveShell {
                     }
                 }
             }
-            OverlayEvent::RightClick { .. } => {
-                self.toggle_panel(ActivePanel::Settings(SettingsPage::Appearance));
-                dirty_popup = true;
+            OverlayEvent::RightClick { x, y } => {
+                let hit_id = self
+                    .bar_scene
+                    .hit_test(x as f32, y as f32)
+                    .map(|n| n.id.clone());
+                if let Some(id) = hit_id
+                    && let Some(entry_id) = id.strip_prefix("app:")
+                    && let Some(entry) = self
+                        .merged_entries
+                        .iter()
+                        .find(|e| e.id == entry_id)
+                        .cloned()
+                {
+                    let now_pinned = pin_or_unpin_app(&mut self.cfg.pinned_apps, &entry);
+                    self.sync_entries_and_icons();
+                    self.persist_cfg();
+                    self.status_note = if now_pinned {
+                        format!("Pinned {}", entry.display_name)
+                    } else {
+                        format!("Unpinned {}", entry.display_name)
+                    };
+                    dirty_bar = true;
+                } else {
+                    self.toggle_panel(ActivePanel::Settings(SettingsPage::Appearance));
+                    dirty_popup = true;
+                }
             }
             OverlayEvent::PopupLeftClick { x, y } => {
                 let hit = self
@@ -533,7 +647,11 @@ impl LiveShell {
                             if let Some(ActivePanel::Settings(p)) = self.active_panel {
                                 reset_page(&mut self.cfg, p);
                                 self.refresh_theme_and_locale();
+                                self.sync_entries_and_icons();
                                 self.persist_cfg();
+                                if self.replace_explorer {
+                                    out.appbar = Some(self.current_appbar_spec());
+                                }
                                 dirty_bar = true;
                                 dirty_popup = true;
                             }
@@ -547,7 +665,13 @@ impl LiveShell {
                             let key = &s[8..];
                             if apply_setting_interaction(&mut self.cfg, key, ratio) {
                                 self.refresh_theme_and_locale();
+                                self.sync_entries_and_icons();
                                 self.persist_cfg();
+                                if self.replace_explorer
+                                    && (key.starts_with("layout.") || key.starts_with("taskbar."))
+                                {
+                                    out.appbar = Some(self.current_appbar_spec());
+                                }
                                 dirty_bar = true;
                                 dirty_popup = true;
                             }
@@ -777,13 +901,20 @@ impl LiveShell {
             }
             OverlayEvent::WindowsChanged => {
                 self.windows = enumerate_windows();
+                self.sync_entries_and_icons();
                 dirty_bar = true;
             }
             OverlayEvent::DisplayChanged => {
                 let mons = enumerate_monitors();
                 if let Some(m) = mons.iter().find(|m| m.is_primary).or_else(|| mons.first()) {
+                    self.monitor_bounds = m.bounds;
+                    self.dpi_scale = m.dpi_scale;
                     self.screen_w = m.bounds.width.max(640.0) as u32;
                     self.screen_h = m.bounds.height.max(480.0) as u32;
+                    self.monitors = mons;
+                    if self.replace_explorer {
+                        out.appbar = Some(self.current_appbar_spec());
+                    }
                     dirty_bar = true;
                     if self.active_panel.is_some() {
                         dirty_popup = true;
@@ -791,7 +922,10 @@ impl LiveShell {
                 }
             }
             OverlayEvent::ExplorerRestarted => {
-                let _ = restore_native_taskbars();
+                if self.replace_explorer {
+                    let _ = hide_native_taskbars();
+                    out.appbar = Some(self.current_appbar_spec());
+                }
             }
             OverlayEvent::CloseRequested => {
                 out.quit = true;
@@ -854,6 +988,7 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
     );
     let _ = clip.load(&paths.clipboard_file);
 
+    let replace_explorer = !safe_mode && !guard_triggered;
     if safe_mode {
         println!("{}", loc.t("mode.safe_banner"));
     } else if guard_triggered {
@@ -861,6 +996,13 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
             "Crash guard active: VOLATILE will not hide Explorer's taskbar automatically. Run --restore to reset."
         );
         let _ = restore_native_taskbars();
+    } else {
+        // Persist recovery flags BEFORE hiding the native taskbar so forced termination
+        // can always be recovered independently of shutdown handlers.
+        recovery.native_taskbar_hidden = true;
+        recovery.appbar_registered = true;
+        let _ = recovery.save(&paths.recovery_file);
+        let _ = hide_native_taskbars();
     }
 
     let monitors = enumerate_monitors();
@@ -868,12 +1010,12 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
         .iter()
         .find(|m| m.is_primary)
         .or_else(|| monitors.first());
-    let screen_w = primary
-        .map(|m| m.bounds.width.max(640.0) as u32)
-        .unwrap_or(1280);
-    let screen_h = primary
-        .map(|m| m.bounds.height.max(480.0) as u32)
-        .unwrap_or(720);
+    let monitor_bounds = primary
+        .map(|m| m.bounds)
+        .unwrap_or_else(|| Rect::new(0.0, 0.0, 1280.0, 720.0));
+    let dpi_scale = primary.map(|m| m.dpi_scale).unwrap_or(1.0);
+    let screen_w = monitor_bounds.width.max(640.0) as u32;
+    let screen_h = monitor_bounds.height.max(480.0) as u32;
     let bar_h = 84u32;
 
     let clock = LocalClockSnapshot::now();
@@ -891,6 +1033,12 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
         animator: ShellAnimator::new(motion),
         clock,
         windows,
+        merged_entries: Vec::new(),
+        icon_cache: HashMap::new(),
+        monitors,
+        monitor_bounds,
+        dpi_scale,
+        replace_explorer,
         screen_w,
         screen_h,
         bar_h,
@@ -925,13 +1073,18 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
             "Offline".into()
         },
     };
+    shell.sync_entries_and_icons();
+    let initial_appbar = shell.current_appbar_spec();
     let initial_bar = shell.render_bar();
 
-    let res = run_layered_overlay(initial_bar, initial_clock_delay, move |ev| {
-        shell.handle_event(ev)
-    });
+    let res = run_layered_overlay_with_appbar(
+        initial_bar,
+        initial_clock_delay,
+        initial_appbar,
+        move |ev| shell.handle_event(ev),
+    );
 
-    if !safe_mode {
+    if replace_explorer {
         let _ = restore_native_taskbars();
     }
     recovery.record_clean_shutdown();

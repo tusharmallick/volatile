@@ -6,10 +6,12 @@ Native Windows 11 taskbar and shell customization application built in Rust with
 
 VOLATILE is a lightweight, standalone Windows 11 taskbar and shell customization workspace (`project_automata`). It compiles to a single native executable (`volatile.exe`) using Win32/WinRT APIs, Direct2D/DirectWrite, DWM, and static MSVC CRT linking (no `vcruntime140.dll` required).
 
-- Safe testing alongside Explorer's native taskbar (`--try`).
-- Immediate native taskbar restoration (`--restore`) and persistent rapid-crash protection.
-- Live dual-window per-pixel-alpha glass overlay on all four screen edges (`Bottom`, `Top`, `Left`, `Right`) with a minute-aligned clock, out-of-context `SetWinEventHook` window tracking, and idle-off spring animations.
-- Interactive popups for **Start** (live keyboard search, calculator, date math, natural-language timers, fuzzy app launch), **Widgets** (optional Hijri calendar, persisted to-dos), **Quick Settings** (live Core Audio volume/mute slider, wheel volume, network status, live theme/calm toggles), **Clock** (live calendar with weekday headers, prev/next month, Hijri option, timer clear), **Clipboard** (on-demand read, secret skipping, DPAPI encryption, click-to-copy, inline QR code), and **Settings** (all 15 pages editable live and persisted to `%APPDATA%\VOLATILE\config.toml`).
+- Safe testing alongside Explorer's native taskbar (`--try`), or normal mode with `AppBar` work-area reservation and crash-guarded native taskbar hiding.
+- Immediate native taskbar restoration (`--restore`) and persistent rapid-crash protection (`recovery.json` saved *before* hiding Explorer).
+- Live dual-window per-pixel-alpha glass overlay on all four screen edges (`Bottom`, `Top`, `Left`, `Right`) with per-monitor DPI scaling (`GetDpiForMonitor`), monitor-disconnect clamping, minute-aligned clock, out-of-context `SetWinEventHook` window tracking, and idle-off spring animations.
+- Real running applications with multi-signal identity (`AppUserModelID` → normalized exe path + host class → `exe+class` → `class` → `hwnd`), on-demand native Win32 icon extraction & caching, window count badges, and right-click pin/unpin.
+- Zero paid APIs, zero cloud services, zero telemetry: optional online weather/news features are deferred in core-first offline mode (no fake weather placeholders).
+- Interactive popups for **Start**, **Widgets**, **Quick Settings**, **Clock**, **Clipboard** (with DPAPI encryption & inline QR), and **Settings** (all 15 pages editable live and persisted to `%APPDATA%\VOLATILE\config.toml`).
 - Offline deterministic PNG renderer (`--render`) supporting dark/light themes, RTL mirroring, and 40 localization catalogs (`src/lang/*.txt`).
 
 ---
@@ -43,11 +45,12 @@ Open PowerShell in the folder containing `volatile.exe` and run:
 ```
 
 - Runs safely alongside your native Windows 11 taskbar without hiding it, reserving conflicting work-area space, or capturing global hotkeys.
-- **Note:** Currently, both `volatile.exe --try` and `volatile.exe` keep Explorer's native taskbar visible while automatic taskbar hiding and AppBar work-area reservation are finalized.
+- To run **normal mode** (hides Explorer's native taskbar and registers an `AppBar` work-area reservation on the selected edge, guarded by persistent crash recovery), run `.\volatile.exe` without `--try`. Run `.\volatile.exe --restore` at any time to immediately show Explorer's taskbar and clear any crash-guard block.
 
 ### Basic controls
-- **Left-click** taskbar icons, **Start**, **Search**, **Widgets**, **Quick Settings**, **Clipboard**, **Clock**, or the **Dynamic Pill**.
-- **Right-click** anywhere on the bar to open **Settings** (all 15 pages save live to `%APPDATA%\VOLATILE\config.toml`, including switching between `Bottom`, `Top`, `Left`, and `Right` under **Layout**).
+- **Left-click** taskbar icons (activates, restores, minimizes, or launches), **Start**, **Search**, **Widgets**, **Quick Settings**, **Clipboard**, **Clock**, or the **Dynamic Pill**.
+- **Right-click** an app button to **pin / unpin** it (persisted to `%APPDATA%\VOLATILE\config.toml`).
+- **Right-click** anywhere else on the bar to open **Settings** (all 15 pages save live to `%APPDATA%\VOLATILE\config.toml`, including switching between `Bottom`, `Top`, `Left`, and `Right` under **Layout**).
 - **Scroll wheel** over the bar or Quick Settings adjusts master Windows volume.
 - **Press `Esc`** once to close an open popup; **press `Esc`** again to exit VOLATILE.
 

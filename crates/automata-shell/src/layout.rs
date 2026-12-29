@@ -5,8 +5,9 @@
 //! truncation tracking.
 
 use automata_core::{
-    BarAlignment, Config, DockEdge, Localizer, PillRestingState, SearchMode, SimpleDate,
-    StartStyle, StickerAnchor, WindowInfo, desktop_tag_color, keys_of,
+    BarAlignment, CombineMode, Config, DockEdge, Localizer, PillRestingState, SearchMode,
+    SimpleDate, StartStyle, StickerAnchor, WindowInfo, desktop_tag_color, keys_of,
+    merged_taskbar_entries,
 };
 use automata_shapes::{Color, Insets, Rect};
 
@@ -150,6 +151,7 @@ impl ViewScene {
 pub(crate) struct BarDynamic<'a> {
     pub(crate) active_desktop: u32,
     pub(crate) is_rtl: bool,
+    pub(crate) dpi_scale: f32,
     pub(crate) time_text: &'a str,
     pub(crate) date_text: &'a str,
     pub(crate) pill_override: Option<&'a str>,
@@ -170,6 +172,7 @@ pub(crate) fn compute_bar_scene(
     let BarDynamic {
         active_desktop,
         is_rtl,
+        dpi_scale,
         time_text,
         date_text,
         pill_override,
@@ -177,10 +180,11 @@ pub(crate) fn compute_bar_scene(
         has_active_timer,
     } = dyn_bar;
     let edge = cfg.layout.edge;
-    let scale = (cfg.layout.ui_scale.clamp(70, 150) as f32) / 100.0;
+    let dpi = dpi_scale.clamp(0.75, 3.0);
+    let scale = (cfg.layout.ui_scale.clamp(70, 150) as f32 / 100.0) * dpi;
     let (base_h, base_slot, _spacing_metric) = cfg.layout.size_preset.metrics();
-    let thickness = (base_h * scale).round().clamp(28.0, 76.0);
-    let slot = (base_slot * scale).round().clamp(30.0, 78.0);
+    let thickness = (base_h * scale).round().clamp(28.0, 140.0);
+    let slot = (base_slot * scale).round().clamp(30.0, 144.0);
     let float_pad = if cfg.layout.floating_dock {
         (cfg.layout.dock_distance.min(24) as f32 * scale).round()
     } else {
@@ -251,11 +255,7 @@ pub(crate) fn compute_bar_scene(
                     "search".into(),
                     sw,
                     loc.t("nav.search").into(),
-                    if cfg.start_search.weather_badge {
-                        "21°".into()
-                    } else {
-                        String::new()
-                    },
+                    String::new(),
                     None,
                     false,
                     0,
@@ -304,35 +304,31 @@ pub(crate) fn compute_bar_scene(
         } else {
             0.0
         };
-        for pin in &cfg.pinned_apps {
-            let matching_wins = windows
-                .iter()
-                .filter(|w| {
-                    w.app_id.eq_ignore_ascii_case(&pin.executable)
-                        || w.exe_name.eq_ignore_ascii_case(&pin.executable)
-                        || w.app_id.eq_ignore_ascii_case(&pin.id)
-                })
-                .count() as u32;
-            let is_active = windows.iter().any(|w| {
-                w.active
-                    && (w.exe_name.eq_ignore_ascii_case(&pin.executable)
-                        || w.app_id.eq_ignore_ascii_case(&pin.id))
-            });
-            let accent = Color::from_hex(&pin.color_override);
+        let mut entries =
+            merged_taskbar_entries(&cfg.pinned_apps, windows, cfg.taskbar.combine_mode, false);
+        if cfg.taskbar.combine_mode == CombineMode::WhenFull {
+            let est_mid = entries.len() as f32 * (slot + label_extra + item_gap.max(0.0));
+            if est_mid > max_bar_w * 0.62 {
+                entries = merged_taskbar_entries(
+                    &cfg.pinned_apps,
+                    windows,
+                    cfg.taskbar.combine_mode,
+                    true,
+                );
+            }
+        }
+        for entry in &entries {
+            let accent = Color::from_hex(&entry.color_override);
             mid_items.push((
                 NodeKind::AppButton,
-                format!("app:{}", pin.id),
+                format!("app:{}", entry.id),
                 slot + label_extra,
-                pin.display_name.clone(),
-                pin.id.clone(),
+                entry.display_name.clone(),
+                entry.app_id.clone(),
                 accent,
-                is_active,
-                pin.badge_count,
-                matching_wins.max(if pin.id == "explorer" || pin.id == "terminal" {
-                    1
-                } else {
-                    0
-                }),
+                entry.active,
+                entry.badge_count,
+                entry.windows.len() as u32,
             ));
         }
 
@@ -366,7 +362,8 @@ pub(crate) fn compute_bar_scene(
                 match cfg.pill.resting_state {
                     PillRestingState::Greeting => loc.t(greeting_key).to_string(),
                     PillRestingState::Date => date_text.to_string(),
-                    PillRestingState::Weather => "21° Clear".to_string(),
+                    // Online weather is deferred under the core-first zero-cost directive.
+                    PillRestingState::Weather => String::new(),
                     PillRestingState::OwnWords => {
                         if cfg.pill.own_words.is_empty() {
                             loc.t("app.name").to_string()
@@ -653,7 +650,11 @@ pub(crate) fn compute_bar_scene(
     }
 
     // Vertical docked edge (Left / Right)
-    let bar_w = (thickness + 24.0).clamp(58.0, 90.0);
+    let v_entries =
+        merged_taskbar_entries(&cfg.pinned_apps, windows, cfg.taskbar.combine_mode, true);
+    let bar_w = (thickness + 24.0 * dpi)
+        .clamp(58.0 * dpi, 136.0)
+        .min(screen.width.max(48.0));
     let bar_x = if edge == DockEdge::Left {
         float_pad.min((screen.width - bar_w).max(0.0))
     } else {
@@ -662,7 +663,7 @@ pub(crate) fn compute_bar_scene(
     let v_margin = if cfg.layout.floating_dock { 16.0 } else { 0.0 };
     let max_bar_h = (screen.height - v_margin * 2.0).max(200.0);
     let slot_v = (slot * 0.94).round().max(36.0);
-    let count = 2 + cfg.pinned_apps.len() + 4; // start, search, apps, widgets, qs, clipboard, clock
+    let count = 2 + v_entries.len() + 4; // start, search, apps, widgets, qs, clipboard, clock
     let natural_h = count as f32 * (slot_v + 6.0) + 28.0;
     let bar_h = natural_h.min(max_bar_h);
     let bar_y = ((screen.height - bar_h) * 0.5).max(v_margin);
@@ -723,27 +724,14 @@ pub(crate) fn compute_bar_scene(
         false,
         0,
     );
-    for pin in &cfg.pinned_apps {
-        let matching_wins = windows
-            .iter()
-            .filter(|w| {
-                w.app_id.eq_ignore_ascii_case(&pin.executable)
-                    || w.exe_name.eq_ignore_ascii_case(&pin.executable)
-                    || w.app_id.eq_ignore_ascii_case(&pin.id)
-            })
-            .count() as u32;
-        let active = windows.iter().any(|w| {
-            w.active
-                && (w.exe_name.eq_ignore_ascii_case(&pin.executable)
-                    || w.app_id.eq_ignore_ascii_case(&pin.id))
-        });
+    for entry in &v_entries {
         push_v(
             NodeKind::AppButton,
-            &format!("app:{}", pin.id),
-            &pin.display_name,
-            &pin.id,
-            active,
-            matching_wins,
+            &format!("app:{}", entry.id),
+            &entry.display_name,
+            &entry.app_id,
+            entry.active,
+            entry.windows.len() as u32,
         );
     }
     push_v(
@@ -1136,12 +1124,12 @@ pub(crate) fn compute_panel_scene_with_ctx(
             (
                 "weather",
                 loc.t("widgets.weather"),
-                "21° Clear · Feels 20° · H 24° L 16°",
+                "Deferred in core-first offline mode",
             ),
             (
                 "hourly",
                 loc.t("widgets.hourly"),
-                "14h 21°  15h 22°  16h 21°  17h 19°  18h 17°",
+                "No external weather API configured",
             ),
             (
                 "system",
