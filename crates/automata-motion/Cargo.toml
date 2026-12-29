@@ -1,0 +1,10 @@
+[package]
+name = "automata-motion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Windows-independent motion, spring physics, easing, and animation timing for VOLATILE"
+
+[lints]
+workspace = true

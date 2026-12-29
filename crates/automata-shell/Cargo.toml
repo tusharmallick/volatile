@@ -1,0 +1,27 @@
+[package]
+name = "automata-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "VOLATILE native Windows 11 taskbar and shell customization executable"
+
+[[bin]]
+name = "volatile"
+path = "src/main.rs"
+
+[dependencies]
+automata-compose.workspace = true
+automata-core.workspace = true
+automata-motion.workspace = true
+automata-platform.workspace = true
+automata-shapes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            run_tests: true
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            run_tests: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy, rustfmt
+      - name: Check formatting
+        if: matrix.run_tests
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Build (fast profile)
+        run: cargo build -p automata-shell --profile fast --target ${{ matrix.target }}
+      - name: Test workspace
+        if: matrix.run_tests
+        run: cargo test --workspace --target ${{ matrix.target }}
+      - name: Smoke render checks
+        if: matrix.run_tests
+        shell: pwsh
+        run: |
+          .\target\${{ matrix.target }}\fast\volatile.exe --render bar out.png
+          .\target\${{ matrix.target }}\fast\volatile.exe --render bar out-light.png light
+          .\target\${{ matrix.target }}\fast\volatile.exe --render bar out-ar.png ar
+          .\target\${{ matrix.target }}\fast\volatile.exe --render settings-look look.png
+      - name: Upload preview renders
+        if: matrix.run_tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: volatile-renders-x64
+          path: |
+            out.png
+            out-light.png
+            out-ar.png
+            look.png
+      - name: Upload volatile.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: volatile-${{ matrix.target }}
+          path: target/${{ matrix.target }}/fast/volatile.exe

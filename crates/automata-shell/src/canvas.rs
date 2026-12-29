@@ -1,0 +1,896 @@
+//! Deterministic pure-Rust SDF glass rasterizer using the shared
+//! `automata-compose` 9-grid shadow brush, rounded-rectangle geometry, rim
+//! strokes, specular veil, crisp vector-style procedural icons, and 5x7 text.
+
+use automata_compose::{GlassSpec, ShadowNineGridBitmap, build_shadow_nine_grid_bgra};
+use automata_core::{Config, IndicatorStyle};
+use automata_shapes::{Color, CornerRadii, Edge, Palette, Rect, ShadowSpec, ThemeMode};
+
+use crate::font::glyph_5x7;
+use crate::layout::{NodeKind, ViewScene};
+
+/// Straight RGBA8 framebuffer.
+#[derive(Debug, Clone)]
+pub(crate) struct Canvas {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+}
+
+impl Canvas {
+    pub(crate) fn new(width: u32, height: u32, bg: Color) -> Self {
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = bg.r;
+            px[1] = bg.g;
+            px[2] = bg.b;
+            px[3] = bg.a;
+        }
+        Self {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn blend_pixel(&mut self, x: i32, y: i32, src: Color) {
+        if src.a == 0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let dst = Color::rgba(
+            self.rgba[idx],
+            self.rgba[idx + 1],
+            self.rgba[idx + 2],
+            self.rgba[idx + 3],
+        );
+        let out = src.over(dst);
+        self.rgba[idx] = out.r;
+        self.rgba[idx + 1] = out.g;
+        self.rgba[idx + 2] = out.b;
+        self.rgba[idx + 3] = out.a;
+    }
+
+    /// Subtle atmospheric desktop wallpaper backdrop used only for offline preview
+    /// renders (`--render`), never for the live transparent overlay.
+    pub(crate) fn fill_preview_backdrop(&mut self, light: bool, accent: Color) {
+        let (w, h) = (self.width.max(1) as f32, self.height.max(1) as f32);
+        for y in 0..self.height {
+            let ty = y as f32 / h;
+            for x in 0..self.width {
+                let tx = x as f32 / w;
+                let base = if light {
+                    Color::rgb(220, 229, 244).lerp(Color::rgb(238, 242, 250), ty)
+                } else {
+                    Color::rgb(12, 16, 26).lerp(Color::rgb(20, 28, 44), ty)
+                };
+                // Soft radial accent glow in top-left and bottom-right corners.
+                let d1 = ((tx - 0.18).powi(2) + (ty - 0.25).powi(2)).sqrt();
+                let d2 = ((tx - 0.82).powi(2) + (ty - 0.78).powi(2)).sqrt();
+                let g1 = ((1.0 - d1 * 1.45).max(0.0).powi(2)) * if light { 0.22 } else { 0.24 };
+                let g2 = ((1.0 - d2 * 1.55).max(0.0).powi(2)) * if light { 0.14 } else { 0.16 };
+                let c = accent.with_alpha((g1 * 255.0) as u8).over(
+                    Color::rgb(138, 108, 255)
+                        .with_alpha((g2 * 255.0) as u8)
+                        .over(base),
+                );
+                let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+                self.rgba[idx] = c.r;
+                self.rgba[idx + 1] = c.g;
+                self.rgba[idx + 2] = c.b;
+                self.rgba[idx + 3] = 255;
+            }
+        }
+    }
+
+    /// Anti-aliased SDF rounded rectangle fill.
+    pub(crate) fn fill_rounded_rect(&mut self, rect: Rect, radii: CornerRadii, color: Color) {
+        if color.a == 0 || rect.is_empty() {
+            return;
+        }
+        let r = radii
+            .max_radius()
+            .min(rect.width * 0.5)
+            .min(rect.height * 0.5);
+        let x0 = (rect.left().floor() as i32 - 1).max(0);
+        let y0 = (rect.top().floor() as i32 - 1).max(0);
+        let x1 = (rect.right().ceil() as i32 + 1).min(self.width as i32);
+        let y1 = (rect.bottom().ceil() as i32 + 1).min(self.height as i32);
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        let hw = rect.width * 0.5;
+        let hh = rect.height * 0.5;
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5 - cy;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5 - cx;
+                let sdf = sd_round_box(px, py, hw, hh, r);
+                let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color.scale_alpha(cov));
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased SDF rounded rectangle border/rim stroke.
+    pub(crate) fn stroke_rounded_rect(
+        &mut self,
+        rect: Rect,
+        radii: CornerRadii,
+        thickness: f32,
+        color: Color,
+    ) {
+        if color.a == 0 || thickness <= 0.0 || rect.is_empty() {
+            return;
+        }
+        let t = thickness * 0.5;
+        let r = radii
+            .max_radius()
+            .min(rect.width * 0.5)
+            .min(rect.height * 0.5);
+        let x0 = (rect.left().floor() as i32 - 2).max(0);
+        let y0 = (rect.top().floor() as i32 - 2).max(0);
+        let x1 = (rect.right().ceil() as i32 + 2).min(self.width as i32);
+        let y1 = (rect.bottom().ceil() as i32 + 2).min(self.height as i32);
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        let hw = rect.width * 0.5;
+        let hh = rect.height * 0.5;
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5 - cy;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5 - cx;
+                let sdf = sd_round_box(px, py, hw, hh, r).abs() - t;
+                let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color.scale_alpha(cov));
+                }
+            }
+        }
+    }
+
+    /// Draws the premultiplied BGRA 9-grid shadow texture built by `automata-compose`.
+    pub(crate) fn draw_shadow_nine_grid(
+        &mut self,
+        bmp: &ShadowNineGridBitmap,
+        rect: Rect,
+        offset_x: f32,
+        offset_y: f32,
+        opacity: f32,
+    ) {
+        let pad = bmp.metrics.pad as f32;
+        let outer = rect.inflate(pad, pad).offset(offset_x, offset_y);
+        let tw = bmp.metrics.tex_width as usize;
+        let th = bmp.metrics.tex_height as usize;
+        let ls = bmp.metrics.left_slice as f32;
+        let ts = bmp.metrics.top_slice as f32;
+        let rs = bmp.metrics.right_slice as f32;
+        let bs = bmp.metrics.bottom_slice as f32;
+        let x0 = outer.left().floor().max(0.0) as i32;
+        let y0 = outer.top().floor().max(0.0) as i32;
+        let x1 = outer.right().ceil().min(self.width as f32) as i32;
+        let y1 = outer.bottom().ceil().min(self.height as f32) as i32;
+
+        for y in y0..y1 {
+            let ly = y as f32 - outer.top();
+            let sy = map_9grid(ly, outer.height, ts, bs, th as f32) as usize;
+            let sy = sy.min(th.saturating_sub(1));
+            for x in x0..x1 {
+                let lx = x as f32 - outer.left();
+                let sx = map_9grid(lx, outer.width, ls, rs, tw as f32) as usize;
+                let sx = sx.min(tw.saturating_sub(1));
+                let pm = bmp.pixels[sy * tw + sx];
+                if pm.a > 0 {
+                    let c = pm.to_rgba().scale_alpha(opacity);
+                    self.blend_pixel(x, y, c);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn fill_rounded_rect_vertical_gradient(
+        &mut self,
+        rect: Rect,
+        radii: CornerRadii,
+        top_color: Color,
+        bottom_color: Color,
+    ) {
+        if (top_color.a == 0 && bottom_color.a == 0) || rect.is_empty() {
+            return;
+        }
+        let r = radii
+            .max_radius()
+            .min(rect.width * 0.5)
+            .min(rect.height * 0.5);
+        let x0 = (rect.left().floor() as i32 - 1).max(0);
+        let y0 = (rect.top().floor() as i32 - 1).max(0);
+        let x1 = (rect.right().ceil() as i32 + 1).min(self.width as i32);
+        let y1 = (rect.bottom().ceil() as i32 + 1).min(self.height as i32);
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        let hw = rect.width * 0.5;
+        let hh = rect.height * 0.5;
+        let inv_h = 1.0 / rect.height.max(1.0);
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5 - cy;
+            let ty = ((y as f32 + 0.5 - rect.top()) * inv_h).clamp(0.0, 1.0);
+            // Smooth top-only specular fade reaching 0 by 55% height.
+            let grad_t = (ty / 0.55).clamp(0.0, 1.0);
+            let grad_c = top_color.lerp(bottom_color, grad_t * grad_t * (3.0 - 2.0 * grad_t));
+            if grad_c.a == 0 {
+                continue;
+            }
+            for x in x0..x1 {
+                let px = x as f32 + 0.5 - cx;
+                let sdf = sd_round_box(px, py, hw, hh, r);
+                let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, grad_c.scale_alpha(cov));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn draw_text_mask(
+        &mut self,
+        mask: &[u8],
+        w: u32,
+        h: u32,
+        x: i32,
+        y: i32,
+        color: Color,
+    ) {
+        let uw = w as usize;
+        for py in 0..h as usize {
+            for px in 0..uw {
+                let a = mask[py * uw + px];
+                if a > 0 {
+                    let eff = color.scale_alpha(a as f32 / 255.0);
+                    self.blend_pixel(x + px as i32, y + py as i32, eff);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn draw_text(&mut self, text: &str, x: i32, y: i32, scale: usize, color: Color) {
+        let pt_px = match scale {
+            0 | 1 => 12i32,
+            2 => 21i32,
+            _ => (scale as i32) * 10,
+        };
+        if let Some((mw, mh, mask)) =
+            automata_compose::rasterize_text_alpha_mask(text, pt_px, scale >= 2)
+        {
+            self.draw_text_mask(&mask, mw, mh, x, y - 4, color);
+            return;
+        }
+        let s = scale.max(1) as i32;
+        let mut cx = x;
+        for ch in text.chars() {
+            let rows = glyph_5x7(ch);
+            for (ry, &mask) in rows.iter().enumerate() {
+                for rx in 0..5 {
+                    if (mask & (1 << (4 - rx))) != 0 {
+                        for dy in 0..s {
+                            for dx in 0..s {
+                                self.blend_pixel(cx + rx * s + dx, y + ry as i32 * s + dy, color);
+                            }
+                        }
+                    }
+                }
+            }
+            cx += 6 * s;
+        }
+    }
+
+    pub(crate) fn draw_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
+        let x0 = ((cx - radius - 1.0).floor() as i32).max(0);
+        let y0 = ((cy - radius - 1.0).floor() as i32).max(0);
+        let x1 = ((cx + radius + 1.0).ceil() as i32).min(self.width as i32);
+        let y1 = ((cy + radius + 1.0).ceil() as i32).min(self.height as i32);
+        for y in y0..y1 {
+            let dy = y as f32 + 0.5 - cy;
+            for x in x0..x1 {
+                let dx = x as f32 + 0.5 - cx;
+                let dist = (dx * dx + dy * dy).sqrt() - radius;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color.scale_alpha(cov));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn draw_rect(&mut self, rect: Rect, color: Color) {
+        let x0 = rect.left().round().max(0.0) as i32;
+        let y0 = rect.top().round().max(0.0) as i32;
+        let x1 = rect.right().round().min(self.width as f32) as i32;
+        let y1 = rect.bottom().round().min(self.height as f32) as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_pixel(x, y, color);
+            }
+        }
+    }
+}
+
+/// Renders a complete [`ViewScene`] onto a [`Canvas`] using the real
+/// `automata-compose` glass spec and 9-grid shadow brush.
+pub(crate) fn render_scene(
+    scene: &ViewScene,
+    cfg: &Config,
+    palette: &Palette,
+    preview_wallpaper: bool,
+) -> Canvas {
+    let mut canvas = Canvas::new(scene.width, scene.height, Color::TRANSPARENT);
+    if preview_wallpaper {
+        canvas.fill_preview_backdrop(palette.mode == ThemeMode::Light, palette.accent);
+    }
+
+    let edge: Edge = scene.edge.into();
+    let shadow_spec: ShadowSpec = cfg.shadow_spec();
+
+    // Render primary glass surface first (shadow -> tint -> veil -> rim).
+    let surf_rect = scene.bar_rect;
+    let is_panel = scene.nodes.iter().any(|n| n.kind == NodeKind::PanelSurface);
+    let mut glass = GlassSpec::from_config(
+        &cfg.appearance,
+        shadow_spec,
+        surf_rect.size(),
+        palette.accent,
+        true,
+        true,
+        preview_wallpaper,
+    );
+    if is_panel {
+        let max_panel_r = (cfg.appearance.corner_roundness.min(100) as f32 / 100.0) * 18.0;
+        glass.radii = CornerRadii::uniform(max_panel_r.clamp(0.0, 18.0));
+    }
+    let shadow_bmp =
+        build_shadow_nine_grid_bgra(shadow_spec, surf_rect, glass.radii, edge, palette.accent);
+    let bounds = shadow_spec.bounds_for(surf_rect, edge);
+    canvas.draw_shadow_nine_grid(
+        &shadow_bmp,
+        surf_rect,
+        bounds.offset_x,
+        bounds.offset_y,
+        glass.props.shadow_opacity,
+    );
+
+    let tint_base = if palette.mode == ThemeMode::Light {
+        palette.surface_elevated
+    } else {
+        glass.surface_color
+    };
+    let tint_color = tint_base.with_alpha((glass.props.tint_alpha * 255.0).round() as u8);
+    canvas.fill_rounded_rect(surf_rect, glass.radii, tint_color);
+
+    // Smooth top specular veil clipped strictly to the glass surface SDF (no hard seam).
+    let veil_top = Color::WHITE.with_alpha((glass.props.veil_alpha * 0.72 * 255.0).round() as u8);
+    canvas.fill_rounded_rect_vertical_gradient(
+        surf_rect.inset(automata_shapes::Insets::uniform(1.0)),
+        glass.radii,
+        veil_top,
+        Color::TRANSPARENT,
+    );
+
+    // Rim border.
+    let rim_color = if palette.mode == ThemeMode::Light {
+        palette.rim
+    } else {
+        glass.border.color
+    };
+    if glass.border.effective_thickness() > 0.0 {
+        canvas.stroke_rounded_rect(
+            surf_rect,
+            glass.radii,
+            glass.border.effective_thickness(),
+            rim_color,
+        );
+    }
+
+    // Draw child nodes.
+    for node in &scene.nodes {
+        let r = node.rect;
+        let center = r.center();
+        match node.kind {
+            NodeKind::BarSurface | NodeKind::PanelSurface => {}
+            NodeKind::Divider => {
+                canvas.draw_rect(r, palette.divider);
+            }
+            NodeKind::StartButton => {
+                if node.active {
+                    canvas.fill_rounded_rect(r, CornerRadii::uniform(8.0), palette.surface_hover);
+                }
+                // Crisp 4-square VOLATILE Start glyph.
+                let sz = 5.0_f32;
+                let gap = 2.0_f32;
+                let total = sz * 2.0 + gap;
+                let sx = center.x - total * 0.5;
+                let sy = center.y - total * 0.5;
+                let colors = [
+                    palette.accent,
+                    palette.accent.lerp(Color::WHITE, 0.25),
+                    palette.accent.lerp(Color::WHITE, 0.15),
+                    palette.accent.lerp(Color::WHITE, 0.35),
+                ];
+                let pts = [
+                    (0.0, 0.0),
+                    (sz + gap, 0.0),
+                    (0.0, sz + gap),
+                    (sz + gap, sz + gap),
+                ];
+                for ((dx, dy), col) in pts.into_iter().zip(colors) {
+                    canvas.fill_rounded_rect(
+                        Rect::new(sx + dx, sy + dy, sz, sz),
+                        CornerRadii::uniform(1.6),
+                        col,
+                    );
+                }
+            }
+            NodeKind::SearchBox => {
+                canvas.fill_rounded_rect(
+                    r,
+                    CornerRadii::uniform(r.height * 0.5),
+                    palette.surface_hover,
+                );
+                canvas.stroke_rounded_rect(
+                    r,
+                    CornerRadii::uniform(r.height * 0.5),
+                    1.0,
+                    palette.divider,
+                );
+                let mx = if scene.is_rtl {
+                    r.right() - 14.0
+                } else {
+                    r.left() + 14.0
+                };
+                canvas.draw_circle(mx, center.y - 1.0, 4.5, palette.text_secondary);
+                canvas.draw_circle(mx, center.y - 1.0, 2.8, tint_base);
+                if r.width > 56.0 {
+                    let tx = if scene.is_rtl {
+                        r.left() + 10.0
+                    } else {
+                        r.left() + 26.0
+                    };
+                    canvas.draw_text(
+                        &node.label,
+                        tx as i32,
+                        (center.y - 3.5) as i32,
+                        1,
+                        palette.text_secondary,
+                    );
+                }
+            }
+            NodeKind::DesktopDots => {
+                let n = node.indicator_count.clamp(1, 5) as usize;
+                let total_w = (n as f32 - 1.0) * 10.0;
+                let start_x = center.x - total_w * 0.5;
+                let dc = node.accent.unwrap_or(palette.accent);
+                for i in 0..n {
+                    let is_cur = node
+                        .secondary
+                        .parse::<usize>()
+                        .ok()
+                        .is_some_and(|v| v == i + 1);
+                    canvas.draw_circle(
+                        start_x + i as f32 * 10.0,
+                        center.y,
+                        if is_cur { 3.6 } else { 2.4 },
+                        if is_cur { dc } else { palette.text_muted },
+                    );
+                }
+            }
+            NodeKind::TagBadge => {
+                let col = node.accent.unwrap_or(palette.accent);
+                canvas.fill_rounded_rect(
+                    r,
+                    CornerRadii::uniform(r.height * 0.5),
+                    col.with_alpha(52),
+                );
+                canvas.stroke_rounded_rect(
+                    r,
+                    CornerRadii::uniform(r.height * 0.5),
+                    1.0,
+                    col.with_alpha(120),
+                );
+                canvas.draw_text(
+                    &node.label,
+                    (r.left() + 9.0) as i32,
+                    (center.y - 3.5) as i32,
+                    1,
+                    palette.text_primary,
+                );
+            }
+            NodeKind::AppButton => {
+                let ic_col = node
+                    .accent
+                    .unwrap_or_else(|| app_tile_color(&node.secondary, palette.accent));
+                if node.active {
+                    canvas.fill_rounded_rect(r, CornerRadii::uniform(8.0), palette.surface_hover);
+                }
+                let icon_sz = (r.height * 0.58).clamp(14.0, 26.0);
+                let ix = if cfg.layout.show_app_labels && r.width > icon_sz + 24.0 {
+                    if scene.is_rtl {
+                        r.right() - icon_sz - 6.0
+                    } else {
+                        r.left() + 6.0
+                    }
+                } else {
+                    center.x - icon_sz * 0.5
+                };
+                let iy =
+                    center.y - icon_sz * 0.5 - if node.indicator_count > 0 { 1.5 } else { 0.0 };
+                canvas.fill_rounded_rect(
+                    Rect::new(ix, iy, icon_sz, icon_sz),
+                    CornerRadii::uniform(5.0),
+                    ic_col,
+                );
+                // Highlight inner corner on tile icon.
+                canvas.fill_rounded_rect(
+                    Rect::new(ix + 2.0, iy + 2.0, icon_sz - 4.0, icon_sz * 0.36),
+                    CornerRadii::uniform(3.0),
+                    Color::rgba(255, 255, 255, 64),
+                );
+                if cfg.layout.show_app_labels && r.width > icon_sz + 24.0 {
+                    let tx = if scene.is_rtl {
+                        r.left() + 6.0
+                    } else {
+                        ix + icon_sz + 6.0
+                    };
+                    canvas.draw_text(
+                        &node.label,
+                        tx as i32,
+                        (center.y - 3.5) as i32,
+                        1,
+                        palette.text_primary,
+                    );
+                }
+                // Running indicator.
+                if node.indicator_count > 0
+                    && cfg.appearance.indicator_style != IndicatorStyle::None
+                {
+                    let ind_col = if node.active {
+                        palette.accent
+                    } else {
+                        palette.text_muted
+                    };
+                    match cfg.appearance.indicator_style {
+                        IndicatorStyle::Dots => {
+                            canvas.draw_circle(center.x, r.bottom() - 2.0, 2.0, ind_col)
+                        }
+                        IndicatorStyle::Lines => {
+                            let lw = if node.active { 14.0 } else { 7.0 };
+                            canvas.fill_rounded_rect(
+                                Rect::new(center.x - lw * 0.5, r.bottom() - 3.0, lw, 2.4),
+                                CornerRadii::uniform(1.2),
+                                ind_col,
+                            );
+                        }
+                        IndicatorStyle::Pill => {
+                            let lw = if node.active { 16.0 } else { 9.0 };
+                            canvas.fill_rounded_rect(
+                                Rect::new(center.x - lw * 0.5, r.bottom() - 4.0, lw, 3.2),
+                                CornerRadii::uniform(1.6),
+                                ind_col,
+                            );
+                        }
+                        IndicatorStyle::Glow => {
+                            canvas.draw_circle(
+                                center.x,
+                                r.bottom() - 2.0,
+                                4.5,
+                                ind_col.with_alpha(90),
+                            );
+                            canvas.draw_circle(center.x, r.bottom() - 2.0, 2.0, ind_col);
+                        }
+                        IndicatorStyle::None => {}
+                    }
+                }
+                // Notification badge.
+                if node.badge_count > 0 && cfg.taskbar.notification_badges {
+                    canvas.draw_circle(ix + icon_sz, iy, 5.5, palette.danger);
+                }
+            }
+            NodeKind::Sticker => {
+                let col = node.accent.unwrap_or(palette.accent);
+                canvas.fill_rounded_rect(
+                    r,
+                    CornerRadii::uniform(r.height * 0.5),
+                    col.with_alpha(64),
+                );
+                canvas.draw_circle(center.x, center.y, 4.5, col);
+            }
+            NodeKind::DynamicPill => {
+                canvas.fill_rounded_rect(
+                    r,
+                    CornerRadii::uniform(r.height * 0.5),
+                    Color::rgba(
+                        0,
+                        0,
+                        0,
+                        if palette.mode == ThemeMode::Light {
+                            18
+                        } else {
+                            92
+                        },
+                    ),
+                );
+                canvas.stroke_rounded_rect(
+                    r,
+                    CornerRadii::uniform(r.height * 0.5),
+                    1.0,
+                    palette.accent.with_alpha(120),
+                );
+                let dot_x = if scene.is_rtl {
+                    r.right() - 11.0
+                } else {
+                    r.left() + 11.0
+                };
+                canvas.draw_circle(dot_x, center.y, 3.2, palette.accent);
+                let tx = if scene.is_rtl {
+                    r.left() + 8.0
+                } else {
+                    r.left() + 20.0
+                };
+                canvas.draw_text(
+                    &node.label,
+                    tx as i32,
+                    (center.y - 3.5) as i32,
+                    1,
+                    palette.text_primary,
+                );
+            }
+            NodeKind::WidgetsButton | NodeKind::ClipboardButton => {
+                canvas.fill_rounded_rect(
+                    Rect::new(center.x - 7.0, center.y - 7.0, 6.0, 6.0),
+                    CornerRadii::uniform(1.6),
+                    palette.text_secondary,
+                );
+                canvas.fill_rounded_rect(
+                    Rect::new(center.x + 1.0, center.y - 7.0, 6.0, 6.0),
+                    CornerRadii::uniform(1.6),
+                    palette.accent,
+                );
+                canvas.fill_rounded_rect(
+                    Rect::new(center.x - 7.0, center.y + 1.0, 6.0, 6.0),
+                    CornerRadii::uniform(1.6),
+                    palette.text_muted,
+                );
+                canvas.fill_rounded_rect(
+                    Rect::new(center.x + 1.0, center.y + 1.0, 6.0, 6.0),
+                    CornerRadii::uniform(1.6),
+                    palette.text_secondary,
+                );
+            }
+            NodeKind::QuickSettingsButton => {
+                canvas.fill_rounded_rect(r, CornerRadii::uniform(8.0), palette.surface_hover);
+                // Three miniature crisp status indicators (Wi-Fi dot, audio bar, battery pill).
+                canvas.draw_circle(center.x - 16.0, center.y, 3.0, palette.text_primary);
+                canvas.fill_rounded_rect(
+                    Rect::new(center.x - 4.0, center.y - 5.0, 3.0, 10.0),
+                    CornerRadii::uniform(1.0),
+                    palette.text_secondary,
+                );
+                canvas.fill_rounded_rect(
+                    Rect::new(center.x + 6.0, center.y - 4.0, 14.0, 8.0),
+                    CornerRadii::uniform(2.0),
+                    palette.success,
+                );
+            }
+            NodeKind::Clock => {
+                canvas.draw_text(
+                    &node.label,
+                    (center.x - 16.0) as i32,
+                    (r.top() + 6.0) as i32,
+                    1,
+                    palette.text_primary,
+                );
+                canvas.draw_text(
+                    &node.secondary,
+                    (center.x - 19.0) as i32,
+                    (r.top() + 19.0) as i32,
+                    1,
+                    palette.text_muted,
+                );
+            }
+            NodeKind::ShowDesktop => {
+                canvas.draw_rect(
+                    Rect::new(center.x, r.top() + 6.0, 2.0, (r.height - 12.0).max(4.0)),
+                    palette.divider,
+                );
+            }
+            NodeKind::PanelHeader => {
+                canvas.draw_text(
+                    &node.label,
+                    (r.left() + 2.0) as i32,
+                    (r.top() + 8.0) as i32,
+                    2,
+                    palette.text_primary,
+                );
+                canvas.draw_rect(
+                    Rect::new(r.left(), r.bottom() - 1.0, r.width, 1.0),
+                    palette.divider,
+                );
+            }
+            NodeKind::SidebarItem => {
+                let bg = if node.active {
+                    palette.accent_soft
+                } else {
+                    Color::TRANSPARENT
+                };
+                canvas.fill_rounded_rect(r, CornerRadii::uniform(7.0), bg);
+                if node.active {
+                    let bar_x = if scene.is_rtl {
+                        r.right() - 4.0
+                    } else {
+                        r.left() + 2.0
+                    };
+                    canvas.fill_rounded_rect(
+                        Rect::new(bar_x, r.top() + 6.0, 3.0, (r.height - 12.0).max(6.0)),
+                        CornerRadii::uniform(1.5),
+                        palette.accent,
+                    );
+                }
+                let tc = if node.active {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                };
+                canvas.draw_text(
+                    &node.label,
+                    (r.left() + 12.0) as i32,
+                    (center.y - 3.5) as i32,
+                    1,
+                    tc,
+                );
+            }
+            NodeKind::Card | NodeKind::SettingRow => {
+                canvas.fill_rounded_rect(r, CornerRadii::uniform(10.0), palette.surface_hover);
+                canvas.stroke_rounded_rect(r, CornerRadii::uniform(10.0), 1.0, palette.divider);
+                canvas.draw_text(
+                    &node.label,
+                    (r.left() + 14.0) as i32,
+                    (r.top() + 11.0) as i32,
+                    1,
+                    palette.text_primary,
+                );
+                if !node.secondary.is_empty() {
+                    let sx = if r.width > 260.0 && node.kind == NodeKind::SettingRow {
+                        (r.right() - 120.0).max(r.left() + 14.0)
+                    } else {
+                        r.left() + 14.0
+                    };
+                    let sy = if r.width > 260.0 && node.kind == NodeKind::SettingRow {
+                        r.top() + 11.0
+                    } else {
+                        r.top() + 28.0
+                    };
+                    canvas.draw_text(
+                        &node.secondary,
+                        sx as i32,
+                        sy as i32,
+                        1,
+                        palette.text_secondary,
+                    );
+                }
+            }
+            NodeKind::Toggle => {
+                let bg = if node.active {
+                    palette.accent
+                } else {
+                    palette.surface_hover
+                };
+                canvas.fill_rounded_rect(r, CornerRadii::uniform(10.0), bg);
+                canvas.stroke_rounded_rect(r, CornerRadii::uniform(10.0), 1.0, palette.divider);
+                let tc = if node.active {
+                    palette.accent_text
+                } else {
+                    palette.text_primary
+                };
+                canvas.draw_text(
+                    &node.label,
+                    (r.left() + 12.0) as i32,
+                    (r.top() + 16.0) as i32,
+                    1,
+                    tc,
+                );
+                canvas.draw_text(
+                    &node.secondary,
+                    (r.left() + 12.0) as i32,
+                    (r.top() + 34.0) as i32,
+                    1,
+                    tc.scale_alpha(0.78),
+                );
+            }
+            NodeKind::Slider => {
+                canvas.fill_rounded_rect(r, CornerRadii::uniform(10.0), palette.surface_hover);
+                canvas.stroke_rounded_rect(r, CornerRadii::uniform(10.0), 1.0, palette.divider);
+                canvas.draw_text(
+                    &node.label,
+                    (r.left() + 14.0) as i32,
+                    (r.top() + 10.0) as i32,
+                    1,
+                    palette.text_primary,
+                );
+                canvas.draw_text(
+                    &node.secondary,
+                    (r.right() - 48.0) as i32,
+                    (r.top() + 10.0) as i32,
+                    1,
+                    palette.text_secondary,
+                );
+                let track = Rect::new(
+                    r.left() + 14.0,
+                    r.bottom() - 12.0,
+                    (r.width - 28.0).max(20.0),
+                    4.0,
+                );
+                canvas.fill_rounded_rect(track, CornerRadii::uniform(2.0), palette.divider);
+                let pct = (node.value_0_100.unwrap_or(50) as f32 / 100.0).clamp(0.0, 1.0);
+                let fill = Rect::new(track.x, track.y, (track.width * pct).max(4.0), track.height);
+                canvas.fill_rounded_rect(fill, CornerRadii::uniform(2.0), palette.accent);
+                canvas.draw_circle(fill.right(), track.center().y, 5.5, palette.accent);
+            }
+            NodeKind::CalendarCell => {
+                let bg = if node.active {
+                    palette.accent
+                } else {
+                    palette
+                        .surface_hover
+                        .scale_alpha(if node.secondary == "dim" { 0.35 } else { 0.85 })
+                };
+                canvas.fill_rounded_rect(r, CornerRadii::uniform(8.0), bg);
+                let tc = if node.active {
+                    palette.accent_text
+                } else if node.secondary == "dim" {
+                    palette.text_muted
+                } else {
+                    palette.text_primary
+                };
+                canvas.draw_text(
+                    &node.label,
+                    (center.x - 6.0) as i32,
+                    (center.y - 3.5) as i32,
+                    1,
+                    tc,
+                );
+            }
+        }
+    }
+
+    canvas
+}
+
+fn sd_round_box(px: f32, py: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let qx = px.abs() - (hw - r);
+    let qy = py.abs() - (hh - r);
+    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+fn map_9grid(coord: f32, total_dst: f32, start_slice: f32, end_slice: f32, total_src: f32) -> f32 {
+    if coord < start_slice {
+        coord
+    } else if coord >= total_dst - end_slice {
+        total_src - (total_dst - coord)
+    } else {
+        let mid_dst = (total_dst - start_slice - end_slice).max(1.0);
+        let mid_src = (total_src - start_slice - end_slice).max(1.0);
+        start_slice + ((coord - start_slice) / mid_dst) * mid_src
+    }
+}
+
+fn app_tile_color(id: &str, fallback: Color) -> Color {
+    match id {
+        "explorer" => Color::rgb(242, 184, 62),
+        "terminal" => Color::rgb(68, 82, 108),
+        "browser" => Color::rgb(46, 174, 214),
+        "settings" => Color::rgb(122, 134, 158),
+        _ => fallback,
+    }
+}

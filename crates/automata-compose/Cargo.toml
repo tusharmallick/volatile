@@ -1,0 +1,27 @@
+[package]
+name = "automata-compose"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native Direct2D, DirectWrite, Windows.UI.Composition, and DWM glass renderer for VOLATILE"
+
+[dependencies]
+automata-core.workspace = true
+automata-shapes.workspace = true
+windows = { workspace = true, features = [
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

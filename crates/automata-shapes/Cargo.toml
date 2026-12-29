@@ -1,0 +1,10 @@
+[package]
+name = "automata-shapes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Windows-independent geometry, color science, contrast, shadows, and palette helpers for VOLATILE"
+
+[lints]
+workspace = true
