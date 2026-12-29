@@ -42,8 +42,9 @@ pub use hotkeys::GlobalHotkey;
 pub use http::{HttpError, https_get};
 pub use ocr::{OcrError, is_ocr_available, recognize_bgra8};
 pub use overlay::{
-    AppBarSpec, OverlayEvent, OverlayFrame, OverlayOutput, PopupUpdate, active_overlay_hwnd,
-    run_layered_overlay, run_layered_overlay_with_appbar,
+    AppBarSpec, BarFrameUpdate, MultiOverlayEvent, MultiOverlayOutput, OverlayEvent, OverlayFrame,
+    OverlayOutput, PopupUpdate, active_overlay_hwnd, run_layered_overlay,
+    run_layered_overlay_with_appbar, run_multi_layered_overlay,
 };
 pub use paths::AppPaths;
 pub use recovery::{
@@ -62,7 +63,7 @@ pub use windows_mgr::{
     open_network_settings, open_safe_uri, open_sound_settings, query_process_creation_time,
     query_process_exe_path_for_hwnd,
 };
-pub use winevent::WinEventWatcher;
+pub use winevent::{WinEventKind, WinEventWatcher};
 
 #[cfg(test)]
 mod tests {

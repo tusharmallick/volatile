@@ -1,38 +1,42 @@
-//! Application state, catalog loading, config persistence, live dual-window
-//! interactive shell loop (minute clock, WinEvent tracking, spring animations,
-//! Start/Widgets/Quick Settings/Clock/Clipboard/editable Settings), and offline
-//! renderer for VOLATILE.
+//! Application state, catalog loading, config persistence, live multi-monitor
+//! interactive shell loop (per-monitor overlay bars & AppBars, live auto-hide
+//! & smart reveal, pinned app drag-to-reorder, real right-click app context
+//! menus, minute clock, WinEvent tracking, spring animations, Start/Widgets/
+//! Quick Settings/Clock/Clipboard/editable Settings), and offline renderer.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use automata_core::{
-    Catalog, Config, Localizer, SettingsPage, SimpleDate, StableWindowOrder, TaskbarEntry,
-    WindowInfo, catalog_filename, merged_taskbar_entries_ordered, pin_or_unpin_app_with_path,
+    AutoHideMode, Catalog, Config, DockEdge, Localizer, MonitorConfig, SettingsPage, SimpleDate,
+    StableWindowOrder, TaskbarEntry, WindowInfo, catalog_filename, merged_taskbar_entries_ordered,
+    pin_or_unpin_app_with_path, reorder_pinned_app, resolve_monitor_pinned_apps, split_windows,
 };
 use automata_motion::MotionPolicy;
 use automata_platform::{
-    AppBarSpec, AppPaths, ClipboardStore, LocalClockSnapshot, MonitorDescriptor, OverlayEvent,
-    OverlayFrame, OverlayOutput, PopupUpdate, RecoveryState, activate_window,
-    active_high_contrast_palette, clamp_rect_to_monitors, detect_default_browser,
-    enumerate_installed_apps, enumerate_monitors, enumerate_windows, extract_window_icon_rgba,
-    get_master_volume, hide_native_taskbars, launch_app, minimize_window, open_network_settings,
-    open_safe_uri, open_sound_settings, prefers_reduced_motion, query_network_status,
-    query_process_creation_time, query_process_exe_path_for_hwnd, query_tablet_posture,
-    read_clipboard_text, restore_native_taskbars, run_layered_overlay_with_appbar, set_master_mute,
-    set_master_volume, system_uses_light_theme, windows_accent_color, write_clipboard_text,
+    AppBarSpec, AppPaths, BarFrameUpdate, ClipboardStore, LocalClockSnapshot, MonitorDescriptor,
+    MultiOverlayEvent, MultiOverlayOutput, OverlayFrame, PopupUpdate, RecoveryState,
+    activate_window, active_high_contrast_palette, clamp_rect_to_monitors, close_window,
+    detect_default_browser, enumerate_installed_apps, enumerate_monitors, enumerate_windows,
+    extract_window_icon_rgba, get_master_volume, hide_native_taskbars, is_left_mouse_down,
+    launch_app, minimize_window, open_network_settings, open_safe_uri, open_sound_settings,
+    prefers_reduced_motion, query_network_status, query_process_creation_time,
+    query_process_exe_path_for_hwnd, query_tablet_posture, read_clipboard_text,
+    restore_native_taskbars, run_multi_layered_overlay, set_master_mute, set_master_volume,
+    system_uses_light_theme, windows_accent_color, write_clipboard_text,
 };
-use automata_shapes::{Color, Edge, Palette, Rect, ThemeMode, generate_palette};
+use automata_shapes::{Color, CornerRadii, Edge, Palette, Rect, ThemeMode, generate_palette};
 
 use crate::animator::ShellAnimator;
-use crate::canvas::{render_scene, render_scene_ex};
+use crate::autohide::{AutoHideController, HideInputs, HidePhase};
+use crate::canvas::{Canvas, render_scene, render_scene_ex};
 use crate::cli::RenderArgs;
 use crate::layout::{
-    BarDynamic, PanelContext, ViewScene, compute_bar_scene, compute_panel_scene,
+    BarDynamic, NodeKind, PanelContext, ViewScene, compute_bar_scene, compute_panel_scene,
     compute_panel_scene_with_ctx,
 };
 use crate::panels::{
-    ActivePanel, ActiveTimer, StartAppItem, TodoItem, apply_setting_interaction,
+    ActivePanel, ActiveTimer, AppContextTarget, StartAppItem, TodoItem, apply_setting_interaction,
     build_clipboard_qr, build_quick_launch_favorites, eval_start_search_all, load_todos,
     page_from_slug, reset_page, save_config, save_todos, unix_now_s,
 };
@@ -114,6 +118,8 @@ pub(crate) fn run_offline_render(args: &RenderArgs) -> Result<(), String> {
                 is_rtl,
                 dpi_scale: 1.0,
                 window_order: None,
+                pinned_override: None,
+                hidden_islands: &[],
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -163,6 +169,20 @@ pub(crate) fn run_offline_render(args: &RenderArgs) -> Result<(), String> {
         };
         let sc = compute_panel_scene_with_ctx(&args.view, 720, 490, &cfg, &loc, is_rtl, &ctx);
         (720, 490, sc)
+    } else if args.view == "app-context" {
+        let items = vec![
+            ("ctx:new".into(), "New window".into(), false),
+            ("ctx:pin".into(), "Unpin from taskbar".into(), false),
+            ("ctx:toggle-min".into(), "Minimize".into(), false),
+            ("ctx:refresh-icon".into(), "Refresh icon".into(), false),
+            ("ctx:close".into(), "Close".into(), false),
+        ];
+        let ctx = PanelContext {
+            context_items: &items,
+            ..PanelContext::default()
+        };
+        let sc = compute_panel_scene_with_ctx(&args.view, 240, 196, &cfg, &loc, is_rtl, &ctx);
+        (240, 196, sc)
     } else {
         let sc = compute_panel_scene(&args.view, 920, 560, &cfg, &loc, is_rtl);
         (920, 560, sc)
@@ -201,31 +221,52 @@ pub(crate) fn run_restore() -> Result<(), String> {
     Ok(())
 }
 
+struct MonitorBarState {
+    monitor: MonitorDescriptor,
+    mon_cfg: MonitorConfig,
+    windows: Vec<WindowInfo>,
+    merged_entries: Vec<TaskbarEntry>,
+    scene: ViewScene,
+    auto_hide: AutoHideController,
+    edge_strip_active: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AppDragState {
+    monitor_id: String,
+    entry_id: String,
+    from_idx: usize,
+    start_x: i32,
+    start_y: i32,
+    dragging: bool,
+    target_idx: Option<usize>,
+    insert_rect: Option<Rect>,
+}
+
 struct LiveShell {
     paths: AppPaths,
     cfg: Config,
     loc: Localizer,
     palette: Palette,
+    motion: MotionPolicy,
     animator: ShellAnimator,
     clock: LocalClockSnapshot,
-    windows: Vec<WindowInfo>,
+    all_windows: Vec<WindowInfo>,
     window_order: StableWindowOrder,
-    merged_entries: Vec<TaskbarEntry>,
     icon_cache: HashMap<String, (u32, u32, Vec<u8>)>,
     start_icon_cache: HashMap<String, (u32, u32, Vec<u8>)>,
     start_favorites: Vec<StartAppItem>,
     installed_apps: Vec<StartAppItem>,
     start_scroll: usize,
     monitors: Vec<MonitorDescriptor>,
-    monitor_bounds: Rect,
-    dpi_scale: f32,
+    bars: Vec<MonitorBarState>,
     replace_explorer: bool,
-    screen_w: u32,
-    screen_h: u32,
-    bar_h: u32,
+    window_dragging: bool,
+    drag_state: Option<AppDragState>,
     active_panel: Option<ActivePanel>,
-    bar_scene: ViewScene,
+    popup_monitor_id: String,
     popup_scene: Option<ViewScene>,
+    context_target: Option<AppContextTarget>,
     start_query: String,
     todos: Vec<TodoItem>,
     clip: ClipboardStore,
@@ -238,6 +279,124 @@ struct LiveShell {
     muted: bool,
     net_connected: bool,
     net_label: String,
+}
+
+fn resolve_monitor_config(cfg: &Config, mon: &MonitorDescriptor) -> MonitorConfig {
+    cfg.monitors
+        .iter()
+        .find(|m| m.id == mon.id)
+        .or_else(|| {
+            if mon.is_primary {
+                cfg.monitors.iter().find(|m| m.id == "primary")
+            } else {
+                None
+            }
+        })
+        .cloned()
+        .unwrap_or_else(|| MonitorConfig {
+            id: mon.id.clone(),
+            enabled: true,
+            auto_hide: cfg.layout.auto_hide,
+            hidden_islands: Vec::new(),
+            pinned_apps: Vec::new(),
+            filter_mode: automata_core::MonitorFilterMode::Everywhere,
+        })
+}
+
+fn effective_bar_edge(cfg: &Config, _mon: &MonitorDescriptor) -> DockEdge {
+    cfg.layout.edge
+}
+
+fn bar_window_rect_for(
+    cfg: &Config,
+    mon: &MonitorDescriptor,
+    all_monitors: &[MonitorDescriptor],
+    slide_progress: f32,
+) -> (i32, i32, u32, u32) {
+    let edge = effective_bar_edge(cfg, mon);
+    let dpi = mon.dpi_scale.clamp(0.75, 3.0);
+    let ui = cfg.layout.ui_scale.clamp(70, 150) as f32 / 100.0;
+    let (base_h, _, _) = cfg.layout.size_preset.metrics();
+    let float_pad = if cfg.layout.floating_dock {
+        (cfg.layout.dock_distance.min(24) as f32 * ui * dpi).round()
+    } else {
+        0.0
+    };
+    let needed_h = ((base_h * ui * dpi).round() + float_pad + 32.0).clamp(72.0, 168.0);
+    let needed_w = ((base_h * ui * dpi).round() + 24.0 * dpi + float_pad + 20.0).clamp(92.0, 168.0);
+    let mw = mon.bounds.width.max(320.0);
+    let mh = mon.bounds.height.max(240.0);
+    let bx = mon.bounds.left();
+    let by = mon.bounds.top();
+    let t = 1.0 - slide_progress.clamp(0.0, 1.0);
+
+    let raw = match edge {
+        DockEdge::Bottom => Rect::new(bx, by + mh - needed_h + t * needed_h, mw, needed_h),
+        DockEdge::Top => Rect::new(bx, by - t * needed_h, mw, needed_h),
+        DockEdge::Left => Rect::new(bx - t * needed_w, by, needed_w, mh),
+        DockEdge::Right => Rect::new(bx + mw - needed_w + t * needed_w, by, needed_w, mh),
+    };
+    // Only clamp when fully shown (during slide-off, let the bar gracefully slide past edge).
+    let rect = if slide_progress >= 0.99 {
+        clamp_rect_to_monitors(raw, all_monitors)
+    } else {
+        raw
+    };
+    (
+        rect.x.round() as i32,
+        rect.y.round() as i32,
+        rect.width.round().max(32.0) as u32,
+        rect.height.round().max(32.0) as u32,
+    )
+}
+
+fn edge_strip_frame(
+    cfg: &Config,
+    mon: &MonitorDescriptor,
+    show_line: bool,
+    amber: bool,
+    accent: Color,
+    amber_color: Color,
+) -> OverlayFrame {
+    let edge = effective_bar_edge(cfg, mon);
+    let strip_thick = 4u32;
+    let bx = mon.bounds.left().round() as i32;
+    let by = mon.bounds.top().round() as i32;
+    let mw = mon.bounds.width.round().max(120.0) as u32;
+    let mh = mon.bounds.height.round().max(120.0) as u32;
+    let (x, y, w, h) = match edge {
+        DockEdge::Bottom => (bx, by + mh as i32 - strip_thick as i32, mw, strip_thick),
+        DockEdge::Top => (bx, by, mw, strip_thick),
+        DockEdge::Left => (bx, by, strip_thick, mh),
+        DockEdge::Right => (bx + mw as i32 - strip_thick as i32, by, strip_thick, mh),
+    };
+    // Minimum alpha=1 so Windows routes WM_MOUSEMOVE/WM_POINTERDOWN strictly to the strip.
+    let mut canvas = Canvas::new(w, h, Color::rgba(0, 0, 0, 1));
+    if show_line || amber {
+        let col = if amber {
+            amber_color.with_alpha(230)
+        } else {
+            accent.with_alpha(150)
+        };
+        let r = match edge {
+            DockEdge::Bottom | DockEdge::Top => {
+                let lw = (w as f32 * 0.16).clamp(72.0, 220.0);
+                Rect::new((w as f32 - lw) * 0.5, 1.0, lw, 2.0)
+            }
+            DockEdge::Left | DockEdge::Right => {
+                let lh = (h as f32 * 0.16).clamp(72.0, 220.0);
+                Rect::new(1.0, (h as f32 - lh) * 0.5, 2.0, lh)
+            }
+        };
+        canvas.fill_rounded_rect(r, CornerRadii::uniform(1.0), col);
+    }
+    OverlayFrame {
+        x,
+        y,
+        width: w,
+        height: h,
+        rgba: canvas.rgba,
+    }
 }
 
 impl LiveShell {
@@ -262,31 +421,129 @@ impl LiveShell {
             self.cfg.accessibility.animations_enabled,
             self.cfg.accessibility.reduced_motion || prefers_reduced_motion(),
         );
+        self.motion = policy;
         self.animator.set_policy(policy);
+        for b in &mut self.bars {
+            b.auto_hide.set_policy(policy);
+        }
     }
 
-    /// Recomputes merged taskbar entries in stable non-Z-order order and extracts
-    /// native HICONs strictly on demand (startup + WinEvent notifications, zero polling).
+    fn sync_monitors(&mut self) -> Vec<String> {
+        let mut fresh = enumerate_monitors();
+        if fresh.is_empty() {
+            fresh.push(MonitorDescriptor {
+                id: "primary".into(),
+                is_primary: true,
+                bounds: Rect::new(0.0, 0.0, 1280.0, 720.0),
+                work_area: Rect::new(0.0, 0.0, 1280.0, 672.0),
+                dpi_scale: 1.0,
+            });
+        }
+        // Deduplicate by monitor ID so no display ever receives duplicate overlays.
+        let mut unique: Vec<MonitorDescriptor> = Vec::new();
+        for m in fresh {
+            if !unique.iter().any(|u| u.id == m.id) {
+                unique.push(m);
+            }
+        }
+        self.monitors = unique;
+
+        let mut removed = Vec::new();
+        let mut next_bars: Vec<MonitorBarState> = Vec::new();
+        let enabled_ids: Vec<String> = self
+            .monitors
+            .iter()
+            .filter(|m| resolve_monitor_config(&self.cfg, m).enabled)
+            .map(|m| m.id.clone())
+            .collect();
+
+        for old in self.bars.drain(..) {
+            if !enabled_ids.contains(&old.monitor.id) {
+                removed.push(old.monitor.id);
+            } else if let Some(mon) = self.monitors.iter().find(|m| m.id == old.monitor.id) {
+                let mon_cfg = resolve_monitor_config(&self.cfg, mon);
+                next_bars.push(MonitorBarState {
+                    monitor: mon.clone(),
+                    mon_cfg,
+                    windows: old.windows,
+                    merged_entries: old.merged_entries,
+                    scene: old.scene,
+                    auto_hide: old.auto_hide,
+                    edge_strip_active: old.edge_strip_active,
+                });
+            }
+        }
+
+        for mon in &self.monitors {
+            let mon_cfg = resolve_monitor_config(&self.cfg, mon);
+            if !mon_cfg.enabled || next_bars.iter().any(|b| b.monitor.id == mon.id) {
+                continue;
+            }
+            let start_hidden = mon_cfg.auto_hide == AutoHideMode::Always;
+            next_bars.push(MonitorBarState {
+                monitor: mon.clone(),
+                mon_cfg,
+                windows: Vec::new(),
+                merged_entries: Vec::new(),
+                scene: ViewScene {
+                    view_name: "bar".into(),
+                    width: mon.bounds.width.max(320.0) as u32,
+                    height: 84,
+                    edge: effective_bar_edge(&self.cfg, mon),
+                    is_rtl: false,
+                    bar_rect: Rect::ZERO,
+                    nodes: Vec::new(),
+                    truncations: Vec::new(),
+                },
+                auto_hide: AutoHideController::new(self.motion, start_hidden),
+                edge_strip_active: false,
+            });
+        }
+
+        self.bars = next_bars;
+        if !self
+            .bars
+            .iter()
+            .any(|b| b.monitor.id == self.popup_monitor_id)
+            && let Some(first) = self
+                .bars
+                .iter()
+                .find(|b| b.monitor.is_primary)
+                .or_else(|| self.bars.first())
+        {
+            self.popup_monitor_id = first.monitor.id.clone();
+        }
+        removed
+    }
+
     fn sync_entries_and_icons(&mut self) {
-        self.merged_entries = merged_taskbar_entries_ordered(
-            &self.cfg.pinned_apps,
-            &self.windows,
-            self.cfg.taskbar.combine_mode,
-            false,
-            Some(&self.window_order),
-        );
-        for entry in &self.merged_entries {
-            if let Some(first_win) = entry.windows.first()
-                && !self.icon_cache.contains_key(&entry.app_id)
-            {
-                if self.icon_cache.len() >= 128 {
-                    continue;
-                }
-                let exe_path = query_process_exe_path_for_hwnd(first_win.hwnd);
-                if let Some(icon) =
-                    extract_window_icon_rgba(first_win.hwnd, exe_path.as_deref(), 48)
+        for bar in &mut self.bars {
+            let (vis, _) = split_windows(
+                &self.all_windows,
+                &bar.monitor.id,
+                bar.monitor.is_primary,
+                bar.mon_cfg.filter_mode,
+            );
+            let pins = resolve_monitor_pinned_apps(&self.cfg.pinned_apps, &bar.mon_cfg.pinned_apps);
+            bar.merged_entries = merged_taskbar_entries_ordered(
+                &pins,
+                &vis,
+                self.cfg.taskbar.combine_mode,
+                false,
+                Some(&self.window_order),
+            );
+            bar.windows = vis;
+            for entry in &bar.merged_entries {
+                if let Some(first_win) = entry.windows.first()
+                    && !self.icon_cache.contains_key(&entry.app_id)
+                    && self.icon_cache.len() < 128
                 {
-                    self.icon_cache.insert(entry.app_id.clone(), icon);
+                    let exe_path = query_process_exe_path_for_hwnd(first_win.hwnd);
+                    if let Some(icon) =
+                        extract_window_icon_rgba(first_win.hwnd, exe_path.as_deref(), 48)
+                    {
+                        self.icon_cache.insert(entry.app_id.clone(), icon);
+                    }
                 }
             }
         }
@@ -326,12 +583,12 @@ impl LiveShell {
         }
     }
 
-    fn current_appbar_spec(&self) -> Option<AppBarSpec> {
-        if !self.replace_explorer {
+    fn appbar_spec_for(&self, bar: &MonitorBarState) -> Option<AppBarSpec> {
+        if !self.replace_explorer || bar.mon_cfg.auto_hide != AutoHideMode::Never {
             return None;
         }
-        let edge: Edge = self.cfg.layout.edge.into();
-        let dpi = self.dpi_scale.clamp(0.75, 3.0);
+        let edge: Edge = effective_bar_edge(&self.cfg, &bar.monitor).into();
+        let dpi = bar.monitor.dpi_scale.clamp(0.75, 3.0);
         let ui = self.cfg.layout.ui_scale.clamp(70, 150) as f32 / 100.0;
         let (base_h, _, _) = self.cfg.layout.size_preset.metrics();
         let float_pad = if self.cfg.layout.floating_dock {
@@ -348,56 +605,95 @@ impl LiveShell {
         };
         Some(AppBarSpec {
             edge,
-            monitor_bounds: self.monitor_bounds,
+            monitor_bounds: bar.monitor.bounds,
             thickness_px: reserved,
         })
     }
 
-    /// Computes the exact Win32 overlay `(x, y, width, height)` for the active
-    /// screen edge so Top goes flush to `y = 0`, Left/Right get full height,
-    /// DPI scaling fits without clipping, and disconnects clamp onto valid displays.
-    fn bar_window_rect(&self) -> (i32, i32, u32, u32) {
-        let edge = self.cfg.layout.edge;
-        let dpi = self.dpi_scale.clamp(0.75, 3.0);
-        let ui = self.cfg.layout.ui_scale.clamp(70, 150) as f32 / 100.0;
-        let (base_h, _, _) = self.cfg.layout.size_preset.metrics();
-        let float_pad = if self.cfg.layout.floating_dock {
-            (self.cfg.layout.dock_distance.min(24) as f32 * ui * dpi).round()
-        } else {
-            0.0
-        };
-        let needed_h = ((base_h * ui * dpi).round() + float_pad + 32.0).clamp(72.0, 168.0);
-        let needed_w =
-            ((base_h * ui * dpi).round() + 24.0 * dpi + float_pad + 20.0).clamp(92.0, 168.0);
-        let thick_h = (self.bar_h as f32).max(needed_h);
-        let bx = self.monitor_bounds.left();
-        let by = self.monitor_bounds.top();
-        let raw = match edge {
-            automata_core::DockEdge::Bottom => Rect::new(
-                bx,
-                by + self.screen_h as f32 - thick_h,
-                self.screen_w as f32,
-                thick_h,
-            ),
-            automata_core::DockEdge::Top => Rect::new(bx, by, self.screen_w as f32, thick_h),
-            automata_core::DockEdge::Left => Rect::new(bx, by, needed_w, self.screen_h as f32),
-            automata_core::DockEdge::Right => Rect::new(
-                bx + self.screen_w as f32 - needed_w,
-                by,
-                needed_w,
-                self.screen_h as f32,
-            ),
-        };
-        let safe = clamp_rect_to_monitors(raw, &self.monitors);
-        (
-            safe.x.round() as i32,
-            safe.y.round() as i32,
-            safe.width.round().max(32.0) as u32,
-            safe.height.round().max(32.0) as u32,
-        )
+    fn bar_obstructed(bar: &MonitorBarState) -> bool {
+        bar.windows
+            .iter()
+            .any(|w| !w.minimized && (w.fullscreen || w.maximized))
     }
 
-    fn render_bar(&mut self) -> OverlayFrame {
+    fn bar_attention(bar: &MonitorBarState, enabled: bool) -> bool {
+        enabled && bar.windows.iter().any(|w| w.flashing)
+    }
+
+    fn evaluate_bar_autohide(
+        &mut self,
+        mon_id: &str,
+        force_instant: bool,
+    ) -> Option<BarFrameUpdate> {
+        let smart = self.cfg.layout.smart_reveal;
+        let delay = self.cfg.layout.reveal_delay_ms;
+        let amber_enabled = self.cfg.layout.amber_attention;
+        let line_enabled = self.cfg.layout.hidden_indicator_line;
+        let popup_here = self.active_panel.is_some() && self.popup_monitor_id == mon_id;
+        let dragging_here = self
+            .drag_state
+            .as_ref()
+            .is_some_and(|d| d.monitor_id == mon_id && d.dragging);
+        let dragging_win = self.window_dragging;
+        let dragging_ext = !self.window_dragging && is_left_mouse_down();
+        let accent = self.palette.accent;
+        let amber_col = self.palette.amber;
+        let cfg_clone = self.cfg.clone();
+
+        let bar = self.bars.iter_mut().find(|b| b.monitor.id == mon_id)?;
+        bar.auto_hide.popup_open = popup_here;
+        bar.auto_hide.dragging_app = dragging_here;
+        let obstructed = Self::bar_obstructed(bar);
+        let attention = Self::bar_attention(bar, amber_enabled);
+        let mode = bar.mon_cfg.auto_hide;
+        let timer_act = bar.auto_hide.evaluate(HideInputs {
+            mode,
+            obstructed_or_fullscreen: obstructed,
+            dragging_window: dragging_win,
+            dragging_external_payload: dragging_ext,
+            has_amber_attention: attention,
+            smart_reveal_enabled: smart,
+            reveal_delay_ms: delay,
+            force_instant_reveal: force_instant,
+        });
+
+        let want_strip = mode != AutoHideMode::Never || obstructed;
+        let is_hidden =
+            bar.auto_hide.phase() == HidePhase::Hidden && bar.auto_hide.progress() < 0.05;
+        let edge_strip = if want_strip && (is_hidden || !bar.edge_strip_active) {
+            bar.edge_strip_active = true;
+            Some(Some(edge_strip_frame(
+                &cfg_clone,
+                &bar.monitor,
+                line_enabled && is_hidden,
+                attention,
+                accent,
+                amber_col,
+            )))
+        } else if !want_strip && bar.edge_strip_active {
+            bar.edge_strip_active = false;
+            Some(None)
+        } else {
+            None
+        };
+
+        Some(BarFrameUpdate {
+            monitor_id: mon_id.to_string(),
+            frame: None,
+            visible: if is_hidden && !bar.auto_hide.is_animating() {
+                Some(false)
+            } else {
+                Some(true)
+            },
+            appbar: None,
+            edge_strip,
+            reveal_timer_ms: timer_act.reveal_delay_ms,
+            hide_timer_ms: timer_act.hide_delay_ms,
+        })
+    }
+
+    fn render_bar_update(&mut self, mon_id: &str, include_appbar: bool) -> Option<BarFrameUpdate> {
+        let idx = self.bars.iter().position(|b| b.monitor.id == mon_id)?;
         let time_txt = self.clock.time_hh_mm();
         let date_txt = self.clock.short_date_label();
         let timer_str = self
@@ -409,19 +705,37 @@ impl LiveShell {
         if !has_timer {
             self.active_timer = None;
         }
-        let (wx, wy, ww, wh) = self.bar_window_rect();
+        let is_rtl = self.is_rtl();
+        let fx = self.animator.snapshot();
+        let drag_insert = self
+            .drag_state
+            .as_ref()
+            .filter(|d| d.monitor_id == mon_id && d.dragging)
+            .and_then(|d| d.insert_rect);
+
+        let bar = &self.bars[idx];
+        let progress = bar.auto_hide.progress();
+        let (wx, wy, ww, wh) =
+            bar_window_rect_for(&self.cfg, &bar.monitor, &self.monitors, progress);
+        let pins = resolve_monitor_pinned_apps(&self.cfg.pinned_apps, &bar.mon_cfg.pinned_apps);
         let scene = compute_bar_scene(
             "bar",
             ww,
             wh,
             &self.cfg,
             &self.loc,
-            &self.windows,
+            &bar.windows,
             BarDynamic {
                 active_desktop: 0,
-                is_rtl: self.is_rtl(),
-                dpi_scale: self.dpi_scale,
+                is_rtl,
+                dpi_scale: bar.monitor.dpi_scale,
                 window_order: Some(&self.window_order),
+                pinned_override: if bar.mon_cfg.pinned_apps.is_empty() {
+                    None
+                } else {
+                    Some(&pins)
+                },
+                hidden_islands: &bar.mon_cfg.hidden_islands,
                 time_text: &time_txt,
                 date_text: &date_txt,
                 pill_override: timer_str.as_deref(),
@@ -429,8 +743,7 @@ impl LiveShell {
                 has_active_timer: has_timer,
             },
         );
-        let fx = self.animator.snapshot();
-        let canvas = render_scene_ex(
+        let mut canvas = render_scene_ex(
             &scene,
             &self.cfg,
             &self.palette,
@@ -439,17 +752,115 @@ impl LiveShell {
             1.0,
             Some(&self.icon_cache),
         );
-        self.bar_scene = scene;
-        OverlayFrame {
-            x: wx,
-            y: wy,
-            width: ww,
-            height: wh,
-            rgba: canvas.rgba,
+        if let Some(ir) = drag_insert {
+            canvas.fill_rounded_rect(ir, CornerRadii::uniform(1.5), self.palette.accent);
         }
+        let appbar = if include_appbar {
+            Some(self.appbar_spec_for(bar))
+        } else {
+            None
+        };
+        let is_hidden = bar.auto_hide.phase() == HidePhase::Hidden
+            && !bar.auto_hide.is_animating()
+            && progress < 0.05;
+        let show_line = self.cfg.layout.hidden_indicator_line && is_hidden;
+        let attention = Self::bar_attention(bar, self.cfg.layout.amber_attention);
+        let want_strip = bar.mon_cfg.auto_hide != AutoHideMode::Never || Self::bar_obstructed(bar);
+        let edge_strip = if want_strip {
+            Some(Some(edge_strip_frame(
+                &self.cfg,
+                &bar.monitor,
+                show_line,
+                attention,
+                self.palette.accent,
+                self.palette.amber,
+            )))
+        } else if bar.edge_strip_active {
+            Some(None)
+        } else {
+            None
+        };
+
+        let bar_mut = &mut self.bars[idx];
+        bar_mut.scene = scene;
+        bar_mut.edge_strip_active = want_strip;
+
+        Some(BarFrameUpdate {
+            monitor_id: mon_id.to_string(),
+            frame: Some(OverlayFrame {
+                x: wx,
+                y: wy,
+                width: ww,
+                height: wh,
+                rgba: canvas.rgba,
+            }),
+            visible: Some(!is_hidden),
+            appbar,
+            edge_strip,
+            reveal_timer_ms: None,
+            hide_timer_ms: None,
+        })
     }
 
-    fn popup_dimensions(panel: ActivePanel) -> (u32, u32) {
+    fn render_all_bars(&mut self, include_appbar: bool) -> Vec<BarFrameUpdate> {
+        let ids: Vec<String> = self.bars.iter().map(|b| b.monitor.id.clone()).collect();
+        ids.into_iter()
+            .filter_map(|id| self.render_bar_update(&id, include_appbar))
+            .collect()
+    }
+
+    fn context_menu_items(&self) -> Vec<(String, String, bool)> {
+        let Some(ref target) = self.context_target else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        if !target.entry.executable.is_empty() {
+            items.push(("ctx:new".into(), "New window".into(), false));
+        }
+        items.push((
+            "ctx:pin".into(),
+            if target.entry.pinned {
+                "Unpin from taskbar".into()
+            } else {
+                "Pin to taskbar".into()
+            },
+            false,
+        ));
+        if !target.entry.windows.is_empty() {
+            if target.entry.windows.len() >= 2 {
+                for w in target.entry.windows.iter().take(6) {
+                    let t = if w.title.trim().is_empty() {
+                        target.entry.display_name.clone()
+                    } else {
+                        w.title.clone()
+                    };
+                    items.push((format!("ctx:win:{}", w.hwnd), t, w.active));
+                }
+            }
+            items.push((
+                "ctx:toggle-min".into(),
+                if target.entry.all_minimized {
+                    "Restore".into()
+                } else {
+                    "Minimize".into()
+                },
+                false,
+            ));
+            items.push(("ctx:refresh-icon".into(), "Refresh icon".into(), false));
+            items.push((
+                "ctx:close".into(),
+                if target.entry.windows.len() >= 2 {
+                    format!("Close all ({})", target.entry.windows.len())
+                } else {
+                    "Close".into()
+                },
+                false,
+            ));
+        }
+        items
+    }
+
+    fn popup_dimensions(&self, panel: ActivePanel) -> (u32, u32) {
         match panel {
             ActivePanel::Settings(_) => (880, 540),
             ActivePanel::Start => (720, 490),
@@ -457,6 +868,10 @@ impl LiveShell {
             ActivePanel::QuickSettings => (560, 420),
             ActivePanel::Clock => (620, 440),
             ActivePanel::Clipboard => (620, 460),
+            ActivePanel::AppContextMenu => {
+                let n = self.context_menu_items().len().max(2) as u32;
+                (236, 32 + n * 34)
+            }
         }
     }
 
@@ -465,42 +880,72 @@ impl LiveShell {
             self.popup_scene = None;
             return PopupUpdate::Hide;
         };
+        let mon = self
+            .bars
+            .iter()
+            .find(|b| b.monitor.id == self.popup_monitor_id)
+            .or_else(|| self.bars.iter().find(|b| b.monitor.is_primary))
+            .or_else(|| self.bars.first());
+        let Some(bar_state) = mon else {
+            return PopupUpdate::Hide;
+        };
+        let mon_desc = bar_state.monitor.clone();
+        let (bx, by, bw, bh) = bar_window_rect_for(&self.cfg, &mon_desc, &self.monitors, 1.0);
+        let ml = mon_desc.bounds.left() as i32;
+        let mt = mon_desc.bounds.top() as i32;
+        let mw = mon_desc.bounds.width.max(320.0) as u32;
+        let mh = mon_desc.bounds.height.max(240.0) as u32;
+
         let fx = self.animator.snapshot();
-        // Keep popup readable from the very first frame (no near-invisible ghost flash).
         let alpha = fx.panel_progress.clamp(0.45, 1.0);
         let slide_px = ((1.0 - fx.panel_progress) * 14.0).round() as i32;
+        let (raw_pw, raw_ph) = self.popup_dimensions(panel);
+        let edge = effective_bar_edge(&self.cfg, &mon_desc);
 
-        let (bx, by, bw, bh) = self.bar_window_rect();
-        let (raw_pw, raw_ph) = Self::popup_dimensions(panel);
-        let edge = self.cfg.layout.edge;
-        let (pw, ph, px, py) = match edge {
-            automata_core::DockEdge::Bottom => {
-                let pw = raw_pw.min(self.screen_w.saturating_sub(24)).max(320);
-                let ph = raw_ph.min(self.screen_h.saturating_sub(bh + 20)).max(240);
-                let px = ((self.screen_w as i32 - pw as i32) / 2).max(8);
-                let py = (by - ph as i32 + 4 + slide_px).max(8);
-                (pw, ph, px, py)
-            }
-            automata_core::DockEdge::Top => {
-                let pw = raw_pw.min(self.screen_w.saturating_sub(24)).max(320);
-                let ph = raw_ph.min(self.screen_h.saturating_sub(bh + 20)).max(240);
-                let px = ((self.screen_w as i32 - pw as i32) / 2).max(8);
-                let py = (by + bh as i32 - 4 - slide_px).max(8);
-                (pw, ph, px, py)
-            }
-            automata_core::DockEdge::Left => {
-                let pw = raw_pw.min(self.screen_w.saturating_sub(bw + 24)).max(320);
-                let ph = raw_ph.min(self.screen_h.saturating_sub(24)).max(240);
-                let px = (bx + bw as i32 - 4 - slide_px).max(8);
-                let py = ((self.screen_h as i32 - ph as i32) / 2).max(8);
-                (pw, ph, px, py)
-            }
-            automata_core::DockEdge::Right => {
-                let pw = raw_pw.min(self.screen_w.saturating_sub(bw + 24)).max(320);
-                let ph = raw_ph.min(self.screen_h.saturating_sub(24)).max(240);
-                let px = (bx - pw as i32 + 4 + slide_px).max(8);
-                let py = ((self.screen_h as i32 - ph as i32) / 2).max(8);
-                (pw, ph, px, py)
+        let (pw, ph, px, py) = if panel == ActivePanel::AppContextMenu
+            && let Some(ref ctx_t) = self.context_target
+        {
+            let pw = raw_pw.min(mw.saturating_sub(16));
+            let ph = raw_ph.min(mh.saturating_sub(16));
+            let (ax, ay) = match edge {
+                DockEdge::Bottom => (ctx_t.anchor_x - (pw as i32) / 2, by - ph as i32 + 4),
+                DockEdge::Top => (ctx_t.anchor_x - (pw as i32) / 2, by + bh as i32 - 4),
+                DockEdge::Left => (bx + bw as i32 - 4, ctx_t.anchor_y - (ph as i32) / 2),
+                DockEdge::Right => (bx - pw as i32 + 4, ctx_t.anchor_y - (ph as i32) / 2),
+            };
+            let cx = ax.clamp(ml + 8, (ml + mw as i32 - pw as i32 - 8).max(ml + 8));
+            let cy = ay.clamp(mt + 8, (mt + mh as i32 - ph as i32 - 8).max(mt + 8));
+            (pw, ph, cx, cy)
+        } else {
+            match edge {
+                DockEdge::Bottom => {
+                    let pw = raw_pw.min(mw.saturating_sub(24)).max(320);
+                    let ph = raw_ph.min(mh.saturating_sub(bh + 20)).max(240);
+                    let px = ml + ((mw as i32 - pw as i32) / 2).max(8);
+                    let py = (by - ph as i32 + 4 + slide_px).max(mt + 8);
+                    (pw, ph, px, py)
+                }
+                DockEdge::Top => {
+                    let pw = raw_pw.min(mw.saturating_sub(24)).max(320);
+                    let ph = raw_ph.min(mh.saturating_sub(bh + 20)).max(240);
+                    let px = ml + ((mw as i32 - pw as i32) / 2).max(8);
+                    let py = (by + bh as i32 - 4 - slide_px).max(mt + 8);
+                    (pw, ph, px, py)
+                }
+                DockEdge::Left => {
+                    let pw = raw_pw.min(mw.saturating_sub(bw + 24)).max(320);
+                    let ph = raw_ph.min(mh.saturating_sub(24)).max(240);
+                    let px = (bx + bw as i32 - 4 - slide_px).max(ml + 8);
+                    let py = mt + ((mh as i32 - ph as i32) / 2).max(8);
+                    (pw, ph, px, py)
+                }
+                DockEdge::Right => {
+                    let pw = raw_pw.min(mw.saturating_sub(bw + 24)).max(320);
+                    let ph = raw_ph.min(mh.saturating_sub(24)).max(240);
+                    let px = (bx - pw as i32 + 4 + slide_px).max(ml + 8);
+                    let py = mt + ((mh as i32 - ph as i32) / 2).max(8);
+                    (pw, ph, px, py)
+                }
             }
         };
 
@@ -514,6 +959,7 @@ impl LiveShell {
                 (e.id, preview, e.pinned)
             })
             .collect();
+        let ctx_items = self.context_menu_items();
         let time_now = self.clock.time_hh_mm();
         let ctx = PanelContext {
             today: self.clock.date(),
@@ -531,6 +977,7 @@ impl LiveShell {
             clipboard_items: &clip_items,
             clipboard_qr_text: self.clip_qr_text.as_deref(),
             active_timer: self.active_timer.as_ref(),
+            context_items: &ctx_items,
             status_note: &self.status_note,
             time_text: &time_now,
         };
@@ -573,16 +1020,20 @@ impl LiveShell {
         }
     }
 
-    fn toggle_panel(&mut self, panel: ActivePanel) {
-        if self.active_panel == Some(panel) {
+    fn toggle_panel_on(&mut self, panel: ActivePanel, monitor_id: &str) {
+        if self.active_panel == Some(panel) && self.popup_monitor_id == monitor_id {
             self.active_panel = None;
+            self.context_target = None;
             self.animator.set_panel_open(false);
             self.status_note.clear();
             return;
         }
+        self.popup_monitor_id = monitor_id.to_string();
         self.status_note.clear();
         self.clip_qr_text = None;
-        // On-demand platform reads strictly when opening the relevant popup (zero idle polling).
+        if panel != ActivePanel::AppContextMenu {
+            self.context_target = None;
+        }
         match panel {
             ActivePanel::QuickSettings => {
                 if let Ok((v, m)) = get_master_volume() {
@@ -625,22 +1076,370 @@ impl LiveShell {
         }
     }
 
-    fn handle_event(&mut self, ev: OverlayEvent) -> OverlayOutput {
-        let mut out = OverlayOutput::default();
-        let mut dirty_bar = false;
+    fn compute_drag_target(
+        &self,
+        monitor_id: &str,
+        x: i32,
+        y: i32,
+    ) -> (Option<usize>, Option<Rect>) {
+        let Some(bar) = self.bars.iter().find(|b| b.monitor.id == monitor_id) else {
+            return (None, None);
+        };
+        let is_vert = matches!(
+            effective_bar_edge(&self.cfg, &bar.monitor),
+            DockEdge::Left | DockEdge::Right
+        );
+        let mut best: Option<(usize, Rect, f32)> = None;
+        for node in &bar.scene.nodes {
+            if node.kind != NodeKind::AppButton {
+                continue;
+            }
+            let Some(eid) = node.id.strip_prefix("app:") else {
+                continue;
+            };
+            let Some(pidx) = self.cfg.pinned_apps.iter().position(|p| p.id == eid) else {
+                continue;
+            };
+            let c = node.rect.center();
+            let dist = if is_vert {
+                (y as f32 - c.y).abs()
+            } else {
+                (x as f32 - c.x).abs()
+            };
+            if best.is_none_or(|b| dist < b.2) {
+                let insert_r = if is_vert {
+                    let iy = if (y as f32) < c.y {
+                        node.rect.top() - 2.0
+                    } else {
+                        node.rect.bottom() - 1.0
+                    };
+                    Rect::new(
+                        node.rect.left() + 4.0,
+                        iy,
+                        (node.rect.width - 8.0).max(16.0),
+                        3.0,
+                    )
+                } else {
+                    let ix = if (x as f32) < c.x {
+                        node.rect.left() - 2.0
+                    } else {
+                        node.rect.right() - 1.0
+                    };
+                    Rect::new(
+                        ix,
+                        node.rect.top() + 4.0,
+                        3.0,
+                        (node.rect.height - 8.0).max(16.0),
+                    )
+                };
+                best = Some((pidx, insert_r, dist));
+            }
+        }
+        best.map(|(i, r, _)| (Some(i), Some(r)))
+            .unwrap_or((None, None))
+    }
+
+    fn merge_bar_update(list: &mut Vec<BarFrameUpdate>, upd: BarFrameUpdate) {
+        if let Some(existing) = list.iter_mut().find(|u| u.monitor_id == upd.monitor_id) {
+            if upd.frame.is_some() {
+                existing.frame = upd.frame;
+            }
+            if upd.visible.is_some() {
+                existing.visible = upd.visible;
+            }
+            if upd.appbar.is_some() {
+                existing.appbar = upd.appbar;
+            }
+            if upd.edge_strip.is_some() {
+                existing.edge_strip = upd.edge_strip;
+            }
+            if upd.reveal_timer_ms.is_some() {
+                existing.reveal_timer_ms = upd.reveal_timer_ms;
+            }
+            if upd.hide_timer_ms.is_some() {
+                existing.hide_timer_ms = upd.hide_timer_ms;
+            }
+        } else {
+            list.push(upd);
+        }
+    }
+
+    fn activate_bar_item(&mut self, monitor_id: &str, id: &str) -> bool {
+        match id {
+            "start" | "search" => {
+                self.toggle_panel_on(ActivePanel::Start, monitor_id);
+                true
+            }
+            "widgets" => {
+                self.toggle_panel_on(ActivePanel::Widgets, monitor_id);
+                true
+            }
+            "quick-settings" => {
+                self.toggle_panel_on(ActivePanel::QuickSettings, monitor_id);
+                true
+            }
+            "clipboard" => {
+                self.toggle_panel_on(ActivePanel::Clipboard, monitor_id);
+                true
+            }
+            "clock" | "pill" => {
+                self.toggle_panel_on(ActivePanel::Clock, monitor_id);
+                true
+            }
+            "show-desktop" => {
+                let _ = restore_native_taskbars();
+                false
+            }
+            other if other.starts_with("app:") => {
+                let entry_id = &other[4..];
+                let entry = self
+                    .bars
+                    .iter()
+                    .find(|b| b.monitor.id == monitor_id)
+                    .and_then(|b| b.merged_entries.iter().find(|e| e.id == entry_id))
+                    .cloned();
+                if let Some(e) = entry {
+                    if let Some(active_win) = e.windows.iter().find(|w| w.active) {
+                        minimize_window(active_win.hwnd);
+                    } else if let Some(first_win) = e.windows.first() {
+                        activate_window(first_win.hwnd);
+                    } else if !e.executable.is_empty() {
+                        let _ = launch_app(&e.executable);
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn any_autohide_animating(&self) -> bool {
+        self.bars.iter().any(|b| b.auto_hide.is_animating())
+    }
+
+    fn handle_event(&mut self, ev: MultiOverlayEvent) -> MultiOverlayOutput {
+        let mut out = MultiOverlayOutput::default();
+        let mut dirty_bars: Vec<String> = Vec::new();
+        let mut include_appbar = false;
         let mut dirty_popup = false;
 
+        let mark_bar = |list: &mut Vec<String>, id: &str| {
+            if !list.iter().any(|s| s == id) {
+                list.push(id.to_string());
+            }
+        };
+
         match ev {
-            OverlayEvent::MouseMove { x, y } => {
-                let next = self
-                    .bar_scene
-                    .hit_test(x as f32, y as f32)
-                    .map(|n| n.id.clone());
-                if self.animator.set_hover(next, false) {
-                    dirty_bar = true;
+            MultiOverlayEvent::MouseMove { monitor_id, x, y } => {
+                if let Some(bar) = self.bars.iter_mut().find(|b| b.monitor.id == monitor_id) {
+                    bar.auto_hide.pointer_on_bar = true;
+                }
+                let active_drag = self
+                    .drag_state
+                    .as_ref()
+                    .filter(|d| d.monitor_id == monitor_id)
+                    .map(|d| (d.start_x, d.start_y, d.dragging));
+                if let Some((sx, sy, already_dragging)) = active_drag {
+                    let dx = (x - sx).abs();
+                    let dy = (y - sy).abs();
+                    let now_dragging = already_dragging || dx.max(dy) >= 6;
+                    if now_dragging && !already_dragging {
+                        out.capture_bar = Some(Some(monitor_id.clone()));
+                    }
+                    let target = if now_dragging {
+                        Some(self.compute_drag_target(&monitor_id, x, y))
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut drag) = self.drag_state {
+                        drag.dragging = now_dragging;
+                        if let Some((tidx, irect)) = target
+                            && (drag.target_idx != tidx || drag.insert_rect != irect)
+                        {
+                            drag.target_idx = tidx;
+                            drag.insert_rect = irect;
+                            mark_bar(&mut dirty_bars, &monitor_id);
+                        }
+                    }
+                } else if let Some(bar) = self.bars.iter().find(|b| b.monitor.id == monitor_id) {
+                    let next = bar.scene.hit_test(x as f32, y as f32).map(|n| n.id.clone());
+                    if self.animator.set_hover(next, false) {
+                        mark_bar(&mut dirty_bars, &monitor_id);
+                    }
+                }
+                if let Some(u) = self.evaluate_bar_autohide(&monitor_id, false) {
+                    Self::merge_bar_update(&mut out.bars, u);
                 }
             }
-            OverlayEvent::PopupMouseMove { x, y } => {
+            MultiOverlayEvent::MouseLeave { monitor_id } => {
+                if let Some(bar) = self.bars.iter_mut().find(|b| b.monitor.id == monitor_id) {
+                    bar.auto_hide.pointer_on_bar = false;
+                }
+                if self.drag_state.is_none() && self.animator.set_hover(None, false) {
+                    mark_bar(&mut dirty_bars, &monitor_id);
+                }
+                if let Some(u) = self.evaluate_bar_autohide(&monitor_id, false) {
+                    Self::merge_bar_update(&mut out.bars, u);
+                }
+            }
+            MultiOverlayEvent::EdgeHover { monitor_id, touch } => {
+                if let Some(bar) = self.bars.iter_mut().find(|b| b.monitor.id == monitor_id) {
+                    bar.auto_hide.pointer_at_edge = true;
+                }
+                if let Some(u) = self.evaluate_bar_autohide(&monitor_id, touch) {
+                    Self::merge_bar_update(&mut out.bars, u);
+                }
+                if self
+                    .bars
+                    .iter()
+                    .find(|b| b.monitor.id == monitor_id)
+                    .is_some_and(|b| b.auto_hide.is_animating())
+                {
+                    mark_bar(&mut dirty_bars, &monitor_id);
+                }
+            }
+            MultiOverlayEvent::EdgeLeave { monitor_id } => {
+                if let Some(bar) = self.bars.iter_mut().find(|b| b.monitor.id == monitor_id) {
+                    bar.auto_hide.pointer_at_edge = false;
+                }
+                if let Some(u) = self.evaluate_bar_autohide(&monitor_id, false) {
+                    Self::merge_bar_update(&mut out.bars, u);
+                }
+            }
+            MultiOverlayEvent::RevealTimer { monitor_id } => {
+                if let Some(bar) = self.bars.iter_mut().find(|b| b.monitor.id == monitor_id) {
+                    bar.auto_hide.on_reveal_timer();
+                }
+                mark_bar(&mut dirty_bars, &monitor_id);
+            }
+            MultiOverlayEvent::HideTimer { monitor_id } => {
+                if let Some(bar) = self.bars.iter_mut().find(|b| b.monitor.id == monitor_id) {
+                    bar.auto_hide.on_hide_timer();
+                }
+                mark_bar(&mut dirty_bars, &monitor_id);
+            }
+            MultiOverlayEvent::LeftDown { monitor_id, x, y } => {
+                let hit = self
+                    .bars
+                    .iter()
+                    .find(|b| b.monitor.id == monitor_id)
+                    .and_then(|b| b.scene.hit_test(x as f32, y as f32))
+                    .map(|n| n.id.clone());
+                if let Some(ref id) = hit {
+                    self.animator.trigger_press(id.clone(), false);
+                    mark_bar(&mut dirty_bars, &monitor_id);
+                    if !self.cfg.layout.locked
+                        && let Some(eid) = id.strip_prefix("app:")
+                        && let Some(from_idx) =
+                            self.cfg.pinned_apps.iter().position(|p| p.id == eid)
+                    {
+                        self.drag_state = Some(AppDragState {
+                            monitor_id,
+                            entry_id: eid.to_string(),
+                            from_idx,
+                            start_x: x,
+                            start_y: y,
+                            dragging: false,
+                            target_idx: None,
+                            insert_rect: None,
+                        });
+                    } else {
+                        self.drag_state = None;
+                    }
+                }
+            }
+            MultiOverlayEvent::LeftUp { monitor_id, x, y } => {
+                if let Some(drag) = self.drag_state.take() {
+                    if drag.dragging {
+                        out.capture_bar = Some(None);
+                        if let Some(to_idx) = drag.target_idx
+                            && reorder_pinned_app(&mut self.cfg.pinned_apps, drag.from_idx, to_idx)
+                        {
+                            self.sync_entries_and_icons();
+                            self.persist_cfg();
+                            for b in &self.bars {
+                                mark_bar(&mut dirty_bars, &b.monitor.id);
+                            }
+                        } else {
+                            mark_bar(&mut dirty_bars, &monitor_id);
+                        }
+                        out.want_animation_timer =
+                            self.animator.is_animating() || self.any_autohide_animating();
+                        if !dirty_bars.is_empty() {
+                            for id in dirty_bars {
+                                if let Some(u) = self.render_bar_update(&id, false) {
+                                    Self::merge_bar_update(&mut out.bars, u);
+                                }
+                            }
+                        }
+                        return out;
+                    }
+                    // Click without exceeding drag threshold -> activate/minimize/launch.
+                    let _ = drag.entry_id;
+                }
+                let hit = self
+                    .bars
+                    .iter()
+                    .find(|b| b.monitor.id == monitor_id)
+                    .and_then(|b| b.scene.hit_test(x as f32, y as f32))
+                    .map(|n| n.id.clone());
+                if let Some(id) = hit
+                    && self.activate_bar_item(&monitor_id, &id)
+                {
+                    dirty_popup = true;
+                }
+            }
+            MultiOverlayEvent::CaptureLost { monitor_id } => {
+                if self.drag_state.take().is_some() {
+                    mark_bar(&mut dirty_bars, &monitor_id);
+                }
+            }
+            MultiOverlayEvent::RightClick { monitor_id, x, y } => {
+                let hit = self
+                    .bars
+                    .iter()
+                    .find(|b| b.monitor.id == monitor_id)
+                    .and_then(|b| {
+                        let n = b.scene.hit_test(x as f32, y as f32)?;
+                        Some((n.id.clone(), n.rect.center()))
+                    });
+                if let Some((id, center)) = hit
+                    && let Some(entry_id) = id.strip_prefix("app:")
+                    && let Some(entry) = self
+                        .bars
+                        .iter()
+                        .find(|b| b.monitor.id == monitor_id)
+                        .and_then(|b| b.merged_entries.iter().find(|e| e.id == entry_id))
+                        .cloned()
+                {
+                    let mon_bounds = self
+                        .bars
+                        .iter()
+                        .find(|b| b.monitor.id == monitor_id)
+                        .map(|b| bar_window_rect_for(&self.cfg, &b.monitor, &self.monitors, 1.0))
+                        .unwrap_or((0, 0, 1280, 84));
+                    let full_exe_path = entry
+                        .windows
+                        .first()
+                        .and_then(|w| query_process_exe_path_for_hwnd(w.hwnd));
+                    self.context_target = Some(AppContextTarget {
+                        monitor_id: monitor_id.clone(),
+                        entry,
+                        full_exe_path,
+                        anchor_x: mon_bounds.0 + center.x.round() as i32,
+                        anchor_y: mon_bounds.1 + center.y.round() as i32,
+                    });
+                    self.toggle_panel_on(ActivePanel::AppContextMenu, &monitor_id);
+                    dirty_popup = true;
+                } else {
+                    self.toggle_panel_on(
+                        ActivePanel::Settings(SettingsPage::Appearance),
+                        &monitor_id,
+                    );
+                    dirty_popup = true;
+                }
+            }
+            MultiOverlayEvent::PopupMouseMove { x, y } => {
                 if let Some(ref sc) = self.popup_scene {
                     let next = sc.hit_test(x as f32, y as f32).map(|n| n.id.clone());
                     if self.animator.set_hover(next, true) {
@@ -648,95 +1447,7 @@ impl LiveShell {
                     }
                 }
             }
-            OverlayEvent::LeftClick { x, y } => {
-                let hit_id = self
-                    .bar_scene
-                    .hit_test(x as f32, y as f32)
-                    .map(|n| n.id.clone());
-                if let Some(id) = hit_id {
-                    self.animator.trigger_press(id.clone(), false);
-                    dirty_bar = true;
-                    match id.as_str() {
-                        "start" | "search" => {
-                            self.toggle_panel(ActivePanel::Start);
-                            dirty_popup = true;
-                        }
-                        "widgets" => {
-                            self.toggle_panel(ActivePanel::Widgets);
-                            dirty_popup = true;
-                        }
-                        "quick-settings" => {
-                            self.toggle_panel(ActivePanel::QuickSettings);
-                            dirty_popup = true;
-                        }
-                        "clipboard" => {
-                            self.toggle_panel(ActivePanel::Clipboard);
-                            dirty_popup = true;
-                        }
-                        "clock" | "pill" => {
-                            self.toggle_panel(ActivePanel::Clock);
-                            dirty_popup = true;
-                        }
-                        "show-desktop" => {
-                            let _ = restore_native_taskbars();
-                        }
-                        other if other.starts_with("app:") => {
-                            let entry_id = &other[4..];
-                            if let Some(entry) = self
-                                .merged_entries
-                                .iter()
-                                .find(|e| e.id == entry_id)
-                                .cloned()
-                            {
-                                if let Some(active_win) = entry.windows.iter().find(|w| w.active) {
-                                    minimize_window(active_win.hwnd);
-                                } else if let Some(first_win) = entry.windows.first() {
-                                    activate_window(first_win.hwnd);
-                                } else if !entry.executable.is_empty() {
-                                    let _ = launch_app(&entry.executable);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            OverlayEvent::RightClick { x, y } => {
-                let hit_id = self
-                    .bar_scene
-                    .hit_test(x as f32, y as f32)
-                    .map(|n| n.id.clone());
-                if let Some(id) = hit_id
-                    && let Some(entry_id) = id.strip_prefix("app:")
-                    && let Some(entry) = self
-                        .merged_entries
-                        .iter()
-                        .find(|e| e.id == entry_id)
-                        .cloned()
-                {
-                    let full_exe_path = entry
-                        .windows
-                        .first()
-                        .and_then(|w| query_process_exe_path_for_hwnd(w.hwnd));
-                    let now_pinned = pin_or_unpin_app_with_path(
-                        &mut self.cfg.pinned_apps,
-                        &entry,
-                        full_exe_path.as_deref(),
-                    );
-                    self.sync_entries_and_icons();
-                    self.persist_cfg();
-                    self.status_note = if now_pinned {
-                        format!("Pinned {}", entry.display_name)
-                    } else {
-                        format!("Unpinned {}", entry.display_name)
-                    };
-                    dirty_bar = true;
-                } else {
-                    self.toggle_panel(ActivePanel::Settings(SettingsPage::Appearance));
-                    dirty_popup = true;
-                }
-            }
-            OverlayEvent::PopupLeftClick { x, y } => {
+            MultiOverlayEvent::PopupLeftClick { x, y } => {
                 let hit = self
                     .popup_scene
                     .as_ref()
@@ -752,19 +1463,89 @@ impl LiveShell {
                     match node.id.as_str() {
                         "panel:close" => {
                             self.active_panel = None;
+                            self.context_target = None;
                             self.animator.set_panel_open(false);
+                            dirty_popup = true;
+                        }
+                        "ctx:new" => {
+                            if let Some(tgt) = self.context_target.take() {
+                                let launch_t = tgt
+                                    .full_exe_path
+                                    .as_deref()
+                                    .unwrap_or(&tgt.entry.executable);
+                                let _ = launch_app(launch_t);
+                            }
+                            self.active_panel = None;
+                            dirty_popup = true;
+                        }
+                        "ctx:pin" => {
+                            if let Some(tgt) = self.context_target.take() {
+                                let _ = pin_or_unpin_app_with_path(
+                                    &mut self.cfg.pinned_apps,
+                                    &tgt.entry,
+                                    tgt.full_exe_path.as_deref(),
+                                );
+                                self.sync_entries_and_icons();
+                                self.persist_cfg();
+                                for b in &self.bars {
+                                    mark_bar(&mut dirty_bars, &b.monitor.id);
+                                }
+                            }
+                            self.active_panel = None;
+                            dirty_popup = true;
+                        }
+                        "ctx:toggle-min" => {
+                            if let Some(tgt) = self.context_target.take() {
+                                if tgt.entry.all_minimized {
+                                    if let Some(w) = tgt.entry.windows.first() {
+                                        activate_window(w.hwnd);
+                                    }
+                                } else {
+                                    for w in &tgt.entry.windows {
+                                        minimize_window(w.hwnd);
+                                    }
+                                }
+                            }
+                            self.active_panel = None;
+                            dirty_popup = true;
+                        }
+                        "ctx:refresh-icon" => {
+                            if let Some(tgt) = self.context_target.take() {
+                                self.icon_cache.remove(&tgt.entry.app_id);
+                                self.sync_entries_and_icons();
+                                mark_bar(&mut dirty_bars, &tgt.monitor_id);
+                            }
+                            self.active_panel = None;
+                            dirty_popup = true;
+                        }
+                        "ctx:close" => {
+                            if let Some(tgt) = self.context_target.take() {
+                                for w in &tgt.entry.windows {
+                                    close_window(w.hwnd);
+                                }
+                            }
+                            self.active_panel = None;
+                            dirty_popup = true;
+                        }
+                        s if s.starts_with("ctx:win:") => {
+                            if let Ok(hwnd) = s[8..].parse::<u64>() {
+                                activate_window(hwnd);
+                            }
+                            self.context_target = None;
+                            self.active_panel = None;
                             dirty_popup = true;
                         }
                         "settings:reset" => {
                             if let Some(ActivePanel::Settings(p)) = self.active_panel {
                                 reset_page(&mut self.cfg, p);
                                 self.refresh_theme_and_locale();
+                                let _ = self.sync_monitors();
                                 self.sync_entries_and_icons();
                                 self.persist_cfg();
-                                if self.replace_explorer {
-                                    out.appbar = Some(self.current_appbar_spec());
+                                include_appbar = self.replace_explorer;
+                                for b in &self.bars {
+                                    mark_bar(&mut dirty_bars, &b.monitor.id);
                                 }
-                                dirty_bar = true;
                                 dirty_popup = true;
                             }
                         }
@@ -777,14 +1558,15 @@ impl LiveShell {
                             let key = &s[8..];
                             if apply_setting_interaction(&mut self.cfg, key, ratio) {
                                 self.refresh_theme_and_locale();
+                                let removed = self.sync_monitors();
+                                out.remove_bars.extend(removed);
                                 self.sync_entries_and_icons();
                                 self.persist_cfg();
-                                if self.replace_explorer
-                                    && (key.starts_with("layout.") || key.starts_with("taskbar."))
-                                {
-                                    out.appbar = Some(self.current_appbar_spec());
+                                include_appbar = self.replace_explorer
+                                    && (key.starts_with("layout.") || key.starts_with("taskbar."));
+                                for b in &self.bars {
+                                    mark_bar(&mut dirty_bars, &b.monitor.id);
                                 }
-                                dirty_bar = true;
                                 dirty_popup = true;
                             }
                         }
@@ -835,7 +1617,9 @@ impl LiveShell {
                                 self.start_query.clear();
                                 self.start_scroll = 0;
                                 self.active_panel = Some(ActivePanel::Clock);
-                                dirty_bar = true;
+                                for b in &self.bars {
+                                    mark_bar(&mut dirty_bars, &b.monitor.id);
+                                }
                                 dirty_popup = true;
                             }
                         }
@@ -874,7 +1658,9 @@ impl LiveShell {
                                 };
                             self.refresh_theme_and_locale();
                             self.persist_cfg();
-                            dirty_bar = true;
+                            for b in &self.bars {
+                                mark_bar(&mut dirty_bars, &b.monitor.id);
+                            }
                             dirty_popup = true;
                         }
                         "qs:calm_mode" => {
@@ -926,7 +1712,9 @@ impl LiveShell {
                         }
                         "cal:clear-timer" => {
                             self.active_timer = None;
-                            dirty_bar = true;
+                            for b in &self.bars {
+                                mark_bar(&mut dirty_bars, &b.monitor.id);
+                            }
                             dirty_popup = true;
                         }
                         "clip:qr" => {
@@ -958,7 +1746,7 @@ impl LiveShell {
                     }
                 }
             }
-            OverlayEvent::Wheel { delta } | OverlayEvent::PopupWheel { delta } => {
+            MultiOverlayEvent::Wheel { delta, .. } | MultiOverlayEvent::PopupWheel { delta } => {
                 if self.active_panel == Some(ActivePanel::Start) {
                     if delta < 0 {
                         self.start_scroll = self.start_scroll.saturating_add(3);
@@ -977,14 +1765,24 @@ impl LiveShell {
                     }
                 }
             }
-            OverlayEvent::KeyDown { vk } => match vk {
+            MultiOverlayEvent::KeyDown { vk } => match vk {
                 0x1B => {
                     if self.active_panel.is_some() {
                         self.active_panel = None;
+                        self.context_target = None;
                         self.animator.set_panel_open(false);
                         dirty_popup = true;
                     } else {
                         out.quit = true;
+                    }
+                }
+                0x5B | 0x5C => {
+                    // Keyboard reveal when Win key is pressed while bar has focus.
+                    let ids: Vec<String> = self.bars.iter().map(|b| b.monitor.id.clone()).collect();
+                    for id in ids {
+                        if let Some(u) = self.evaluate_bar_autohide(&id, true) {
+                            Self::merge_bar_update(&mut out.bars, u);
+                        }
                     }
                 }
                 0x08 if self.active_panel == Some(ActivePanel::Start) => {
@@ -1007,7 +1805,9 @@ impl LiveShell {
                         self.start_query.clear();
                         self.start_scroll = 0;
                         self.active_panel = Some(ActivePanel::Clock);
-                        dirty_bar = true;
+                        for b in &self.bars {
+                            mark_bar(&mut dirty_bars, &b.monitor.id);
+                        }
                         dirty_popup = true;
                     } else if let Some(txt) = eval.calc_text {
                         let clean = txt.trim_start_matches("= ").to_string();
@@ -1024,7 +1824,7 @@ impl LiveShell {
                 }
                 _ => {}
             },
-            OverlayEvent::CharInput { ch } => {
+            MultiOverlayEvent::CharInput { ch } => {
                 if self.active_panel == Some(ActivePanel::Start)
                     && !ch.is_control()
                     && self.start_query.len() < 64
@@ -1034,67 +1834,103 @@ impl LiveShell {
                     dirty_popup = true;
                 }
             }
-            OverlayEvent::ClockTick => {
+            MultiOverlayEvent::ClockTick => {
                 self.clock = LocalClockSnapshot::now();
                 out.next_clock_tick_ms = Some(self.clock.ms_until_next_minute());
-                dirty_bar = true;
+                for b in &self.bars {
+                    mark_bar(&mut dirty_bars, &b.monitor.id);
+                }
                 if self.active_panel == Some(ActivePanel::Clock) {
                     dirty_popup = true;
                 }
             }
-            OverlayEvent::AnimationTick => {
+            MultiOverlayEvent::AnimationTick => {
                 let changed = self.animator.step(None);
                 if changed.bar {
-                    dirty_bar = true;
+                    for b in &self.bars {
+                        mark_bar(&mut dirty_bars, &b.monitor.id);
+                    }
                 }
                 if changed.popup && self.active_panel.is_some() {
                     dirty_popup = true;
                 }
-            }
-            OverlayEvent::WindowsChanged => {
-                self.windows = enumerate_windows();
-                self.window_order.sync(&self.windows);
-                self.sync_entries_and_icons();
-                dirty_bar = true;
-            }
-            OverlayEvent::DisplayChanged => {
-                let mons = enumerate_monitors();
-                if let Some(m) = mons.iter().find(|m| m.is_primary).or_else(|| mons.first()) {
-                    self.monitor_bounds = m.bounds;
-                    self.dpi_scale = m.dpi_scale;
-                    self.screen_w = m.bounds.width.max(640.0) as u32;
-                    self.screen_h = m.bounds.height.max(480.0) as u32;
-                    self.monitors = mons;
-                    if self.replace_explorer {
-                        out.appbar = Some(self.current_appbar_spec());
-                    }
-                    dirty_bar = true;
-                    if self.active_panel.is_some() {
-                        dirty_popup = true;
+                for b in &mut self.bars {
+                    if b.auto_hide.step(None) {
+                        mark_bar(&mut dirty_bars, &b.monitor.id);
                     }
                 }
             }
-            OverlayEvent::ExplorerRestarted => {
+            MultiOverlayEvent::WindowsChanged => {
+                self.all_windows = enumerate_windows();
+                self.window_order.sync(&self.all_windows);
+                self.sync_entries_and_icons();
+                let ids: Vec<String> = self.bars.iter().map(|b| b.monitor.id.clone()).collect();
+                for id in ids {
+                    if let Some(u) = self.evaluate_bar_autohide(&id, false) {
+                        Self::merge_bar_update(&mut out.bars, u);
+                    }
+                    mark_bar(&mut dirty_bars, &id);
+                }
+            }
+            MultiOverlayEvent::MoveSizeStart => {
+                self.window_dragging = true;
+            }
+            MultiOverlayEvent::MoveSizeEnd => {
+                self.window_dragging = false;
+                let ids: Vec<String> = self.bars.iter().map(|b| b.monitor.id.clone()).collect();
+                for id in ids {
+                    if let Some(u) = self.evaluate_bar_autohide(&id, false) {
+                        Self::merge_bar_update(&mut out.bars, u);
+                    }
+                }
+            }
+            MultiOverlayEvent::DisplayChanged => {
+                let removed = self.sync_monitors();
+                out.remove_bars.extend(removed);
+                self.sync_entries_and_icons();
+                include_appbar = self.replace_explorer;
+                for b in &self.bars {
+                    mark_bar(&mut dirty_bars, &b.monitor.id);
+                }
+                if self.active_panel.is_some() {
+                    dirty_popup = true;
+                }
+            }
+            MultiOverlayEvent::ExplorerRestarted => {
                 if self.replace_explorer {
                     let _ = hide_native_taskbars();
-                    out.appbar = Some(self.current_appbar_spec());
+                    include_appbar = true;
+                    for b in &self.bars {
+                        mark_bar(&mut dirty_bars, &b.monitor.id);
+                    }
                 }
             }
-            OverlayEvent::CloseRequested => {
+            MultiOverlayEvent::CloseRequested => {
                 out.quit = true;
             }
-            OverlayEvent::PopupRightClick { .. } => {
+            MultiOverlayEvent::PopupRightClick { .. } => {
                 let _ = open_safe_uri("ms-settings:");
             }
         }
 
-        if dirty_bar {
-            out.bar = Some(self.render_bar());
-        }
+        // Sync auto-hide when popup opens or closes on any monitor.
         if dirty_popup {
+            let ids: Vec<String> = self.bars.iter().map(|b| b.monitor.id.clone()).collect();
+            for id in ids {
+                if let Some(u) = self.evaluate_bar_autohide(&id, false) {
+                    Self::merge_bar_update(&mut out.bars, u);
+                }
+            }
             out.popup = Some(self.render_popup());
         }
-        out.want_animation_timer = self.animator.is_animating();
+
+        for id in dirty_bars {
+            if let Some(u) = self.render_bar_update(&id, include_appbar) {
+                Self::merge_bar_update(&mut out.bars, u);
+            }
+        }
+
+        out.want_animation_timer = self.animator.is_animating() || self.any_autohide_animating();
         out
     }
 }
@@ -1158,66 +1994,43 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
         let _ = hide_native_taskbars();
     }
 
-    let monitors = enumerate_monitors();
-    let primary = monitors
-        .iter()
-        .find(|m| m.is_primary)
-        .or_else(|| monitors.first());
-    let monitor_bounds = primary
-        .map(|m| m.bounds)
-        .unwrap_or_else(|| Rect::new(0.0, 0.0, 1280.0, 720.0));
-    let dpi_scale = primary.map(|m| m.dpi_scale).unwrap_or(1.0);
-    let screen_w = monitor_bounds.width.max(640.0) as u32;
-    let screen_h = monitor_bounds.height.max(480.0) as u32;
-    let bar_h = 84u32;
-
     let clock = LocalClockSnapshot::now();
     let initial_clock_delay = clock.ms_until_next_minute();
-    let windows = enumerate_windows();
-    let creation_times: Vec<(u64, u64)> = windows
+    let all_windows = enumerate_windows();
+    let creation_times: Vec<(u64, u64)> = all_windows
         .iter()
         .map(|w| (w.hwnd, query_process_creation_time(w.hwnd)))
         .collect();
     let mut window_order = StableWindowOrder::new();
-    window_order.sync_with_creation_times(&windows, &creation_times);
+    window_order.sync_with_creation_times(&all_windows, &creation_times);
     let (vol, muted) = get_master_volume().unwrap_or((0.5, false));
     let net = query_network_status();
     let todos = load_todos(&paths.notes_file);
 
     let mut shell = LiveShell {
         paths: paths.clone(),
-        cfg: cfg.clone(),
+        cfg,
         loc,
         palette,
+        motion,
         animator: ShellAnimator::new(motion),
         clock,
-        windows,
+        all_windows,
         window_order,
-        merged_entries: Vec::new(),
         icon_cache: HashMap::new(),
         start_icon_cache: HashMap::new(),
         start_favorites: Vec::new(),
         installed_apps: Vec::new(),
         start_scroll: 0,
-        monitors,
-        monitor_bounds,
-        dpi_scale,
+        monitors: Vec::new(),
+        bars: Vec::new(),
         replace_explorer,
-        screen_w,
-        screen_h,
-        bar_h,
+        window_dragging: false,
+        drag_state: None,
         active_panel: None,
-        bar_scene: ViewScene {
-            view_name: "bar".into(),
-            width: screen_w,
-            height: bar_h,
-            edge: cfg.layout.edge,
-            is_rtl: false,
-            bar_rect: automata_shapes::Rect::ZERO,
-            nodes: Vec::new(),
-            truncations: Vec::new(),
-        },
+        popup_monitor_id: String::new(),
         popup_scene: None,
+        context_target: None,
         start_query: String::new(),
         todos,
         clip,
@@ -1237,17 +2050,14 @@ pub(crate) fn run_shell(safe_mode: bool) -> Result<(), String> {
             "Offline".into()
         },
     };
+    let _ = shell.sync_monitors();
     shell.refresh_installed_apps();
     shell.sync_entries_and_icons();
-    let initial_appbar = shell.current_appbar_spec();
-    let initial_bar = shell.render_bar();
+    let initial_bars = shell.render_all_bars(replace_explorer);
 
-    let res = run_layered_overlay_with_appbar(
-        initial_bar,
-        initial_clock_delay,
-        initial_appbar,
-        move |ev| shell.handle_event(ev),
-    );
+    let res = run_multi_layered_overlay(initial_bars, initial_clock_delay, move |ev| {
+        shell.handle_event(ev)
+    });
 
     if replace_explorer {
         let _ = restore_native_taskbars();

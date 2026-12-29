@@ -2,6 +2,14 @@
 
 All notable changes to VOLATILE are documented in this file.
 
+## [0.4.0] - 2026-12-30
+
+### Added
+- **Independent per-monitor taskbar overlay windows**: Upgraded `automata-platform::overlay` with `run_multi_layered_overlay` (hidden timer host HWND, independent per-monitor `bar_hwnd` + `AppBarRegistration` + `edge_hwnd`, `WM_DPICHANGED`, `WM_POWERBROADCAST` wake handling, `TrackMouseEvent(TME_LEAVE)`, `SetCapture`/`ReleaseCapture`, `WM_POINTERDOWN` touch reveal). Wired `LiveShell` to manage `Vec<MonitorBarState>` deduplicated by monitor ID, using `split_windows`, `resolve_monitor_pinned_apps`, per-monitor `hidden_islands`, per-monitor `dpi_scale`, and monitor-local popup anchoring.
+- **Live auto-hide & smart reveal**: Added `automata-shell::autohide::AutoHideController` (`HideInputs`, spring slide animation, idle-off once settled) and hooked `EVENT_SYSTEM_MOVESIZESTART`/`EVENT_SYSTEM_MOVESIZEEND` in `WinEventWatcher::start_ex` for zero-polling window-drag suppression, plus event-driven 4px `alpha=1` edge trigger strips with optional indicator line and amber attention highlight, touch instant reveal, Win-key reveal, and per-bar one-shot reveal/hide timers.
+- **Drag-to-reorder pinned apps & real app context menu**: Added pointer-captured pinned app drag-to-reorder (6px threshold, `cfg.layout.locked` guard, crisp 3px accent insertion bar, atomic `config.toml` persistence) and real right-click `ActivePanel::AppContextMenu` (`New window`, `Pin`/`Unpin` with full exe path, individual window switcher rows for grouped apps, `Minimize`/`Restore`, `Refresh icon`, `Close`/`Close all`).
+- Added unit tests `autohide_smart_reveal_suppresses_window_drag_and_allows_drops_and_attention` and `mixed_dpi_per_monitor_pins_hidden_islands_and_context_menu` (46 total passing tests).
+
 ## [0.3.1] - 2026-12-30
 
 ### Fixed

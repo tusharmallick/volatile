@@ -1109,7 +1109,17 @@ pub(crate) fn render_scene_ex(
                 };
                 canvas.fill_rounded_rect(r, CornerRadii::uniform(7.0), bg);
                 canvas.stroke_rounded_rect(r, CornerRadii::uniform(7.0), 1.0, palette.divider);
-                canvas.draw_text_centered(&node.label, r, 1, tc);
+                if node.id.starts_with("ctx:") {
+                    canvas.draw_text(
+                        &node.label,
+                        (r.left() + 12.0) as i32,
+                        (center.y - 3.5) as i32,
+                        1,
+                        tc,
+                    );
+                } else {
+                    canvas.draw_text_centered(&node.label, r, 1, tc);
+                }
             }
             NodeKind::Toggle => {
                 let bg = if node.active {

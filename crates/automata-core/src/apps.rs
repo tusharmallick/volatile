@@ -487,6 +487,29 @@ pub fn is_junk_start_shortcut(name: &str) -> bool {
     JUNK_TERMS.iter().any(|term| low.contains(term))
 }
 
+/// Filters a global `pinned_apps` slice down to a monitor's configured pinned IDs
+/// when `monitor_pinned_ids` is non-empty, preserving monitor order.
+pub fn resolve_monitor_pinned_apps(
+    global_pinned: &[PinnedAppConfig],
+    monitor_pinned_ids: &[String],
+) -> Vec<PinnedAppConfig> {
+    if monitor_pinned_ids.is_empty() {
+        return global_pinned.to_vec();
+    }
+    let mut out = Vec::with_capacity(monitor_pinned_ids.len());
+    for wanted in monitor_pinned_ids {
+        let w = wanted.trim().to_ascii_lowercase();
+        if let Some(found) = global_pinned.iter().find(|p| {
+            p.id.eq_ignore_ascii_case(&w)
+                || p.executable.eq_ignore_ascii_case(&w)
+                || p.display_name.eq_ignore_ascii_case(&w)
+        }) {
+            out.push(found.clone());
+        }
+    }
+    out
+}
+
 /// Reorders a pinned application button cleanly.
 pub fn reorder_pinned_app(pinned: &mut [PinnedAppConfig], from_idx: usize, to_idx: usize) -> bool {
     if from_idx >= pinned.len() || to_idx >= pinned.len() || from_idx == to_idx {

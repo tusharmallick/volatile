@@ -13,6 +13,16 @@ use automata_core::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Target state for the live right-click taskbar app context menu.
+#[derive(Debug, Clone)]
+pub(crate) struct AppContextTarget {
+    pub(crate) monitor_id: String,
+    pub(crate) entry: automata_core::TaskbarEntry,
+    pub(crate) full_exe_path: Option<String>,
+    pub(crate) anchor_x: i32,
+    pub(crate) anchor_y: i32,
+}
+
 /// Currently open interactive popup panel anchored to the taskbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActivePanel {
@@ -21,6 +31,7 @@ pub(crate) enum ActivePanel {
     QuickSettings,
     Clock,
     Clipboard,
+    AppContextMenu,
     Settings(SettingsPage),
 }
 
@@ -32,6 +43,7 @@ impl ActivePanel {
             Self::QuickSettings => "quick-settings".to_string(),
             Self::Clock => "clock".to_string(),
             Self::Clipboard => "clipboard".to_string(),
+            Self::AppContextMenu => "app-context".to_string(),
             Self::Settings(p) => format!("settings-{}", p.slug()),
         }
     }

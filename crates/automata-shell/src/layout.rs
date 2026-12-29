@@ -93,6 +93,7 @@ pub(crate) struct PanelContext<'a> {
     pub(crate) clipboard_items: &'a [(u64, String, bool)],
     pub(crate) clipboard_qr_text: Option<&'a str>,
     pub(crate) active_timer: Option<&'a ActiveTimer>,
+    pub(crate) context_items: &'a [(String, String, bool)],
     pub(crate) status_note: &'a str,
     pub(crate) time_text: &'a str,
 }
@@ -119,6 +120,7 @@ impl Default for PanelContext<'static> {
             clipboard_items: &[],
             clipboard_qr_text: None,
             active_timer: None,
+            context_items: &[],
             status_note: "",
             time_text: "20:40",
         }
@@ -159,6 +161,8 @@ pub(crate) struct BarDynamic<'a> {
     pub(crate) is_rtl: bool,
     pub(crate) dpi_scale: f32,
     pub(crate) window_order: Option<&'a StableWindowOrder>,
+    pub(crate) pinned_override: Option<&'a [automata_core::PinnedAppConfig]>,
+    pub(crate) hidden_islands: &'a [String],
     pub(crate) time_text: &'a str,
     pub(crate) date_text: &'a str,
     pub(crate) pill_override: Option<&'a str>,
@@ -181,12 +185,16 @@ pub(crate) fn compute_bar_scene(
         is_rtl,
         dpi_scale,
         window_order,
+        pinned_override,
+        hidden_islands,
         time_text,
         date_text,
         pill_override,
         greeting_key,
         has_active_timer,
     } = dyn_bar;
+    let is_hidden = |name: &str| hidden_islands.iter().any(|h| h.eq_ignore_ascii_case(name));
+    let active_pins = pinned_override.unwrap_or(&cfg.pinned_apps);
     let edge = cfg.layout.edge;
     let dpi = dpi_scale.clamp(0.75, 3.0);
     let scale = (cfg.layout.ui_scale.clamp(70, 150) as f32 / 100.0) * dpi;
@@ -228,7 +236,7 @@ pub(crate) fn compute_bar_scene(
         let mut mid_items: Vec<ZoneItem> = Vec::new();
         let mut right_items: Vec<ZoneItem> = Vec::new();
 
-        if cfg.start_search.start_style != StartStyle::Hidden {
+        if cfg.start_search.start_style != StartStyle::Hidden && !is_hidden("start") {
             left_items.push((
                 NodeKind::StartButton,
                 "start".into(),
@@ -241,34 +249,36 @@ pub(crate) fn compute_bar_scene(
                 0,
             ));
         }
-        match cfg.start_search.search_mode {
-            SearchMode::Hidden => {}
-            SearchMode::IconOnly => {
-                left_items.push((
-                    NodeKind::SearchBox,
-                    "search".into(),
-                    slot * 0.9,
-                    loc.t("nav.search").into(),
-                    String::new(),
-                    None,
-                    false,
-                    0,
-                    0,
-                ));
-            }
-            SearchMode::SearchBox => {
-                let sw = (146.0 * scale).min(max_bar_w * 0.18).max(72.0);
-                left_items.push((
-                    NodeKind::SearchBox,
-                    "search".into(),
-                    sw,
-                    loc.t("nav.search").into(),
-                    String::new(),
-                    None,
-                    false,
-                    0,
-                    0,
-                ));
+        if !is_hidden("search") {
+            match cfg.start_search.search_mode {
+                SearchMode::Hidden => {}
+                SearchMode::IconOnly => {
+                    left_items.push((
+                        NodeKind::SearchBox,
+                        "search".into(),
+                        slot * 0.9,
+                        loc.t("nav.search").into(),
+                        String::new(),
+                        None,
+                        false,
+                        0,
+                        0,
+                    ));
+                }
+                SearchMode::SearchBox => {
+                    let sw = (146.0 * scale).min(max_bar_w * 0.18).max(72.0);
+                    left_items.push((
+                        NodeKind::SearchBox,
+                        "search".into(),
+                        sw,
+                        loc.t("nav.search").into(),
+                        String::new(),
+                        None,
+                        false,
+                        0,
+                        0,
+                    ));
+                }
             }
         }
         if cfg.personalization.tag_enabled && !cfg.personalization.tag_text.trim().is_empty() {
@@ -313,7 +323,7 @@ pub(crate) fn compute_bar_scene(
             0.0
         };
         let mut entries = merged_taskbar_entries_ordered(
-            &cfg.pinned_apps,
+            active_pins,
             windows,
             cfg.taskbar.combine_mode,
             false,
@@ -323,7 +333,7 @@ pub(crate) fn compute_bar_scene(
             let est_mid = entries.len() as f32 * (slot + label_extra + item_gap.max(0.0));
             if est_mid > max_bar_w * 0.62 {
                 entries = merged_taskbar_entries_ordered(
-                    &cfg.pinned_apps,
+                    active_pins,
                     windows,
                     cfg.taskbar.combine_mode,
                     true,
@@ -387,7 +397,7 @@ pub(crate) fn compute_bar_scene(
             ));
         }
 
-        if cfg.pill.enabled {
+        if cfg.pill.enabled && !is_hidden("pill") {
             let pill_label = if let Some(ov) = pill_override {
                 ov.to_string()
             } else {
@@ -431,7 +441,7 @@ pub(crate) fn compute_bar_scene(
             }
         }
 
-        if cfg.widgets.enabled {
+        if cfg.widgets.enabled && !is_hidden("widgets") {
             right_items.push((
                 NodeKind::WidgetsButton,
                 "widgets".into(),
@@ -455,7 +465,7 @@ pub(crate) fn compute_bar_scene(
             0,
             0,
         ));
-        if cfg.clipboard.enabled {
+        if cfg.clipboard.enabled && !is_hidden("clipboard") {
             right_items.push((
                 NodeKind::ClipboardButton,
                 "clipboard".into(),
@@ -692,7 +702,7 @@ pub(crate) fn compute_bar_scene(
 
     // Vertical docked edge (Left / Right)
     let v_entries = merged_taskbar_entries_ordered(
-        &cfg.pinned_apps,
+        active_pins,
         windows,
         cfg.taskbar.combine_mode,
         true,
@@ -849,6 +859,63 @@ pub(crate) fn compute_panel_scene_with_ctx(
     is_rtl: bool,
     ctx: &PanelContext<'_>,
 ) -> ViewScene {
+    if view_name == "app-context" {
+        let panel = Rect::new(
+            8.0,
+            8.0,
+            (surface_w as f32 - 16.0).max(80.0),
+            (surface_h as f32 - 16.0).max(40.0),
+        );
+        let mut ctx_nodes = vec![LayoutNode {
+            kind: NodeKind::PanelSurface,
+            id: "panel-surface".into(),
+            rect: panel,
+            label: "app-context".into(),
+            secondary: String::new(),
+            accessible_name: "App context menu".into(),
+            accessible_value: String::new(),
+            accent: None,
+            active: false,
+            badge_count: 0,
+            indicator_count: 0,
+            truncated: false,
+            value_0_100: None,
+        }];
+        let row_h = 30.0_f32;
+        for (i, (id, label, active)) in ctx.context_items.iter().enumerate() {
+            let y = panel.y + 8.0 + i as f32 * (row_h + 4.0);
+            if y + row_h > panel.bottom() - 4.0 {
+                break;
+            }
+            let (rendered, tr) = crate::font::truncate_text(label, panel.width - 36.0, 1);
+            ctx_nodes.push(LayoutNode {
+                kind: NodeKind::Button,
+                id: id.clone(),
+                rect: Rect::new(panel.x + 8.0, y, (panel.width - 16.0).max(40.0), row_h),
+                label: rendered,
+                secondary: String::new(),
+                accessible_name: label.clone(),
+                accessible_value: String::new(),
+                accent: None,
+                active: *active,
+                badge_count: 0,
+                indicator_count: 0,
+                truncated: tr,
+                value_0_100: None,
+            });
+        }
+        return ViewScene {
+            view_name: view_name.to_string(),
+            width: surface_w,
+            height: surface_h,
+            edge: cfg.layout.edge,
+            is_rtl,
+            bar_rect: panel,
+            nodes: ctx_nodes,
+            truncations: Vec::new(),
+        };
+    }
+
     let container = Rect::new(0.0, 0.0, surface_w as f32, surface_h as f32);
     let panel = container.inset(Insets::uniform(24.0));
     let mut nodes = Vec::new();

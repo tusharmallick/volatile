@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod animator;
+mod autohide;
 mod canvas;
 mod cli;
 mod font;
@@ -100,6 +101,8 @@ mod tests {
                         is_rtl: false,
                         dpi_scale: 1.0,
                         window_order: None,
+                        pinned_override: None,
+                        hidden_islands: &[],
                         time_text: "20:40",
                         date_text: "29 Dec",
                         pill_override: None,
@@ -155,6 +158,8 @@ mod tests {
                 is_rtl: false,
                 dpi_scale: 1.0,
                 window_order: None,
+                pinned_override: None,
+                hidden_islands: &[],
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -174,6 +179,8 @@ mod tests {
                 is_rtl: true,
                 dpi_scale: 1.0,
                 window_order: None,
+                pinned_override: None,
+                hidden_islands: &[],
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -272,6 +279,8 @@ mod tests {
                 is_rtl: false,
                 dpi_scale: 1.0,
                 window_order: None,
+                pinned_override: None,
+                hidden_islands: &[],
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -295,6 +304,8 @@ mod tests {
                     is_rtl: false,
                     dpi_scale: 1.0,
                     window_order: None,
+                    pinned_override: None,
+                    hidden_islands: &[],
                     time_text: "20:40",
                     date_text: "29 Dec",
                     pill_override: None,
@@ -363,6 +374,8 @@ mod tests {
                 is_rtl: false,
                 dpi_scale: 1.0,
                 window_order: None,
+                pinned_override: None,
+                hidden_islands: &[],
                 time_text: "20:40",
                 date_text: "29 Dec",
                 pill_override: None,
@@ -478,5 +491,134 @@ mod tests {
         let today = automata_core::SimpleDate::new(2026, 12, 29).unwrap();
         let res = panels::eval_start_search_all("spot", today, &favs, &installed);
         assert_eq!(res.matched_apps[0].name, "Spotify");
+    }
+
+    #[test]
+    fn autohide_smart_reveal_suppresses_window_drag_and_allows_drops_and_attention() {
+        let mut ah =
+            autohide::AutoHideController::new(automata_motion::MotionPolicy::instant(), true);
+        assert_eq!(ah.phase(), autohide::HidePhase::Hidden);
+        assert_eq!(ah.progress(), 0.0);
+
+        // Window drag near edge must suppress auto-hide reveal.
+        ah.pointer_at_edge = true;
+        let t = ah.evaluate(autohide::HideInputs {
+            mode: automata_core::AutoHideMode::Always,
+            obstructed_or_fullscreen: false,
+            dragging_window: true,
+            dragging_external_payload: false,
+            has_amber_attention: false,
+            smart_reveal_enabled: true,
+            reveal_delay_ms: 250,
+            force_instant_reveal: false,
+        });
+        assert_eq!(ah.phase(), autohide::HidePhase::Hidden);
+        assert_eq!(t.reveal_delay_ms, Some(None));
+
+        // External file/text drop near edge must reveal immediately.
+        ah.evaluate(autohide::HideInputs {
+            mode: automata_core::AutoHideMode::Always,
+            obstructed_or_fullscreen: false,
+            dragging_window: false,
+            dragging_external_payload: true,
+            has_amber_attention: false,
+            smart_reveal_enabled: true,
+            reveal_delay_ms: 250,
+            force_instant_reveal: false,
+        });
+        assert_eq!(ah.phase(), autohide::HidePhase::Shown);
+        ah.step(Some(0.016));
+        assert!((ah.progress() - 1.0).abs() < 1e-4);
+
+        // Leaving edge transitions to WaitingHide then Hidden on hide timer.
+        ah.pointer_at_edge = false;
+        let t2 = ah.evaluate(autohide::HideInputs {
+            mode: automata_core::AutoHideMode::Always,
+            obstructed_or_fullscreen: false,
+            dragging_window: false,
+            dragging_external_payload: false,
+            has_amber_attention: false,
+            smart_reveal_enabled: true,
+            reveal_delay_ms: 250,
+            force_instant_reveal: false,
+        });
+        assert_eq!(ah.phase(), autohide::HidePhase::WaitingHide);
+        assert_eq!(
+            t2.hide_delay_ms,
+            Some(Some(autohide::DEFAULT_HIDE_DELAY_MS))
+        );
+        ah.on_hide_timer();
+        assert_eq!(ah.phase(), autohide::HidePhase::Hidden);
+
+        // Amber attention overrides hidden state immediately.
+        ah.evaluate(autohide::HideInputs {
+            mode: automata_core::AutoHideMode::Always,
+            obstructed_or_fullscreen: false,
+            dragging_window: false,
+            dragging_external_payload: false,
+            has_amber_attention: true,
+            smart_reveal_enabled: true,
+            reveal_delay_ms: 500,
+            force_instant_reveal: false,
+        });
+        assert_eq!(ah.phase(), autohide::HidePhase::Shown);
+    }
+
+    #[test]
+    fn mixed_dpi_per_monitor_pins_hidden_islands_and_context_menu() {
+        let cfg = Config::default();
+        let loc = state::load_localizer("en");
+        let mon_pins = automata_core::resolve_monitor_pinned_apps(
+            &cfg.pinned_apps,
+            &["settings".into(), "explorer".into()],
+        );
+        assert_eq!(mon_pins.len(), 2);
+        assert_eq!(mon_pins[0].id, "settings");
+        assert_eq!(mon_pins[1].id, "explorer");
+
+        let hidden = ["pill".to_string(), "widgets".to_string()];
+        let sc = layout::compute_bar_scene(
+            "bar",
+            2560,
+            140,
+            &cfg,
+            &loc,
+            &[],
+            layout::BarDynamic {
+                active_desktop: 0,
+                is_rtl: false,
+                dpi_scale: 1.5,
+                window_order: None,
+                pinned_override: Some(&mon_pins),
+                hidden_islands: &hidden,
+                time_text: "20:40",
+                date_text: "29 Dec",
+                pill_override: None,
+                greeting_key: "pill.greeting.afternoon",
+                has_active_timer: false,
+            },
+        );
+        assert!(!sc.nodes.iter().any(|n| n.id == "pill"));
+        assert!(!sc.nodes.iter().any(|n| n.id == "widgets"));
+        assert!(
+            sc.bar_rect.height > 48.0,
+            "1.5x DPI should scale bar height"
+        );
+        assert!(sc.bar_rect.right() <= 2560.5);
+
+        let ctx_items = vec![
+            ("ctx:new".into(), "New window".into(), false),
+            ("ctx:pin".into(), "Unpin from taskbar".into(), false),
+            ("ctx:close".into(), "Close".into(), false),
+        ];
+        let pctx = layout::PanelContext {
+            context_items: &ctx_items,
+            ..layout::PanelContext::default()
+        };
+        let menu =
+            layout::compute_panel_scene_with_ctx("app-context", 236, 134, &cfg, &loc, false, &pctx);
+        assert!(menu.nodes.iter().any(|n| n.id == "ctx:new"));
+        assert!(menu.nodes.iter().any(|n| n.id == "ctx:pin"));
+        assert!(menu.nodes.iter().any(|n| n.id == "ctx:close"));
     }
 }
