@@ -96,7 +96,7 @@ struct ActiveOverlay {
     popup_hwnd: HWND,
     anim_timer_on: bool,
     popup_visible: bool,
-    handler: EventHandler,
+    handler: Option<EventHandler>,
 }
 
 /// Runs a live dual-window per-pixel-alpha overlay (dock bar + on-demand
@@ -182,7 +182,7 @@ pub fn run_layered_overlay(
                 popup_hwnd,
                 anim_timer_on: false,
                 popup_visible: false,
-                handler: Box::new(handler),
+                handler: Some(Box::new(handler)),
             });
         });
 
@@ -310,9 +310,13 @@ unsafe extern "system" fn overlay_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let tb_msg = TASKBAR_CREATED_MSG.with(|c| *c.borrow());
-    let is_popup =
-        ACTIVE_STATE.with(|slot| slot.borrow().as_ref().is_some_and(|a| a.popup_hwnd == hwnd));
+    let tb_msg = TASKBAR_CREATED_MSG.with(|c| c.try_borrow().map(|v| *v).unwrap_or(0));
+    let is_popup = ACTIVE_STATE.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.popup_hwnd == hwnd))
+            .unwrap_or(false)
+    });
 
     let event = if tb_msg != 0 && msg == tb_msg {
         Some(OverlayEvent::ExplorerRestarted)
@@ -381,80 +385,104 @@ unsafe extern "system" fn overlay_wndproc(
     };
 
     if let Some(ev) = event {
-        let (bar_hwnd, quit) = ACTIVE_STATE.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            let Some(active) = guard.as_mut() else {
-                return (hwnd, false);
-            };
-            let out = (active.handler)(ev);
-
-            if let Some(bar_frame) = out.bar {
-                let _ = present_rgba_frame(active.bar_hwnd, &bar_frame);
-            }
-            if let Some(pop_upd) = out.popup {
-                match pop_upd {
-                    PopupUpdate::Keep => {}
-                    PopupUpdate::Hide => {
-                        if active.popup_visible {
-                            unsafe {
-                                let _ = ShowWindow(active.popup_hwnd, SW_HIDE);
-                            }
-                            active.popup_visible = false;
-                        }
-                    }
-                    PopupUpdate::Show { frame, focus } => {
-                        let _ = present_rgba_frame(active.popup_hwnd, &frame);
-                        unsafe {
-                            let _ = SetWindowPos(
-                                active.popup_hwnd,
-                                Some(HWND_TOPMOST),
-                                frame.x,
-                                frame.y,
-                                frame.width as i32,
-                                frame.height as i32,
-                                if focus {
-                                    SWP_SHOWWINDOW
-                                } else {
-                                    SWP_NOACTIVATE | SWP_SHOWWINDOW
-                                },
-                            );
-                            if focus && !active.popup_visible {
-                                let _ = ShowWindow(active.popup_hwnd, SW_SHOW);
-                                let _ = SetForegroundWindow(active.popup_hwnd);
-                            } else if !active.popup_visible {
-                                let _ = ShowWindow(active.popup_hwnd, SW_SHOWNOACTIVATE);
-                            }
-                        }
-                        active.popup_visible = true;
-                    }
-                }
-            }
-
-            if out.want_animation_timer && !active.anim_timer_on {
-                unsafe {
-                    let _ = SetTimer(Some(active.bar_hwnd), TIMER_ANIM, 16, None);
-                }
-                active.anim_timer_on = true;
-            } else if !out.want_animation_timer && active.anim_timer_on {
-                unsafe {
-                    let _ = KillTimer(Some(active.bar_hwnd), TIMER_ANIM);
-                }
-                active.anim_timer_on = false;
-            }
-
-            if let Some(ms) = out.next_clock_tick_ms {
-                unsafe {
-                    let _ = SetTimer(Some(active.bar_hwnd), TIMER_CLOCK, ms.max(250), None);
-                }
-            }
-
-            (active.bar_hwnd, out.quit)
+        // Temporarily take the handler out of ACTIVE_STATE so ZERO RefCell borrows
+        // remain active while invoking user callbacks or Win32 APIs (ShellExecuteW,
+        // SetWindowPos, ShowWindow, SetForegroundWindow) that may re-enter wndproc.
+        let taken = ACTIVE_STATE.with(|slot| {
+            let mut guard = slot.try_borrow_mut().ok()?;
+            let active = guard.as_mut()?;
+            let handler = active.handler.take()?;
+            Some((
+                active.bar_hwnd,
+                active.popup_hwnd,
+                active.anim_timer_on,
+                active.popup_visible,
+                handler,
+            ))
         });
-        if quit || (matches!(ev, OverlayEvent::CloseRequested) && !is_popup) {
+
+        let Some((bar_hwnd, popup_hwnd, mut anim_timer_on, mut popup_visible, mut handler)) = taken
+        else {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+
+        let out = handler(ev);
+
+        if let Some(bar_frame) = out.bar {
+            let _ = present_rgba_frame(bar_hwnd, &bar_frame);
+        }
+        if let Some(pop_upd) = out.popup {
+            match pop_upd {
+                PopupUpdate::Keep => {}
+                PopupUpdate::Hide => {
+                    if popup_visible {
+                        unsafe {
+                            let _ = ShowWindow(popup_hwnd, SW_HIDE);
+                        }
+                        popup_visible = false;
+                    }
+                }
+                PopupUpdate::Show { frame, focus } => {
+                    let _ = present_rgba_frame(popup_hwnd, &frame);
+                    unsafe {
+                        let _ = SetWindowPos(
+                            popup_hwnd,
+                            Some(HWND_TOPMOST),
+                            frame.x,
+                            frame.y,
+                            frame.width as i32,
+                            frame.height as i32,
+                            if focus {
+                                SWP_SHOWWINDOW
+                            } else {
+                                SWP_NOACTIVATE | SWP_SHOWWINDOW
+                            },
+                        );
+                        if focus && !popup_visible {
+                            let _ = ShowWindow(popup_hwnd, SW_SHOW);
+                            let _ = SetForegroundWindow(popup_hwnd);
+                        } else if !popup_visible {
+                            let _ = ShowWindow(popup_hwnd, SW_SHOWNOACTIVATE);
+                        }
+                    }
+                    popup_visible = true;
+                }
+            }
+        }
+
+        if out.want_animation_timer && !anim_timer_on {
+            unsafe {
+                let _ = SetTimer(Some(bar_hwnd), TIMER_ANIM, 16, None);
+            }
+            anim_timer_on = true;
+        } else if !out.want_animation_timer && anim_timer_on {
+            unsafe {
+                let _ = KillTimer(Some(bar_hwnd), TIMER_ANIM);
+            }
+            anim_timer_on = false;
+        }
+
+        if let Some(ms) = out.next_clock_tick_ms {
+            unsafe {
+                let _ = SetTimer(Some(bar_hwnd), TIMER_CLOCK, ms.max(250), None);
+            }
+        }
+
+        // Restore handler and updated flags before leaving wndproc.
+        ACTIVE_STATE.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && let Some(active) = guard.as_mut()
+            {
+                active.anim_timer_on = anim_timer_on;
+                active.popup_visible = popup_visible;
+                active.handler = Some(handler);
+            }
+        });
+
+        if out.quit || (matches!(ev, OverlayEvent::CloseRequested) && !is_popup) {
             unsafe {
                 let _ = DestroyWindow(bar_hwnd);
             }
-            return LRESULT(0);
         }
         return LRESULT(0);
     }

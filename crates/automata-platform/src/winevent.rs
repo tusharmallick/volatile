@@ -87,7 +87,9 @@ unsafe extern "system" fn winevent_proc(
         return;
     }
     WIN_EVENT_CALLBACK.with(|slot| {
-        if let Some(cb) = slot.borrow().as_ref() {
+        if let Ok(guard) = slot.try_borrow()
+            && let Some(cb) = guard.as_ref()
+        {
             cb();
         }
     });
