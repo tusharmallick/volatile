@@ -35,17 +35,9 @@ cargo build -p automata-shell --profile fast
 
 # Offline deterministic visual previews
 target\fast\volatile.exe --render bar out.png
-<img width="1280" height="88" alt="out" src="https://github.com/user-attachments/assets/e972aa10-3dd4-4d1e-a8d7-8baa977a46de" />
-
 target\fast\volatile.exe --render bar out-light.png light
-<img width="1280" height="88" alt="out-light" src="https://github.com/user-attachments/assets/fa55aabe-200a-44bd-897f-d5a58f481ed4" />
-
 target\fast\volatile.exe --render bar out-ar.png ar
-<img width="1280" height="88" alt="out-ar" src="https://github.com/user-attachments/assets/33f09402-cca8-43e1-96c7-623bcde5dcec" />
-
 target\fast\volatile.exe --render settings-look look.png
-<img width="920" height="560" alt="look" src="https://github.com/user-attachments/assets/28b3afa0-7caa-4d34-a1ff-0ab0fba1984b" />
-
 target\fast\volatile.exe --render widgets widgets.png
 target\fast\volatile.exe --render quick-settings quick-settings.png
 target\fast\volatile.exe --render clock clock.png
